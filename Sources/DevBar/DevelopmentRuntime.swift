@@ -22,40 +22,50 @@ enum DevelopmentRuntime {
     static func stateURL(_ path: String, target: String? = ProcessInfo.processInfo.environment["DEVBAR_TARGET_ID"]) -> URL {
         return ProjectStore().directory.appendingPathComponent("development/" + TargetRuntime.key(target.map { path + "\n" + $0 } ?? path) + ".json")
     }
-    static func state(_ path: String, target: String? = nil, exact: Bool = false) -> State? {
-        states(path, target: target, exact: exact).first
+    static func state(_ path: String, target: String? = nil, exact: Bool = false,
+                      table: [Int: LiveProcess]? = nil, saved: [SavedProject]? = nil, runs: [RunRecord]? = nil) -> State? {
+        states(path, target: target, exact: exact, table: table, saved: saved, runs: runs).first
     }
     static func recordedState(_ path: String, target: String?) -> State? {
         guard let data = ProjectProfiles.data(stateURL(path, target: target)) else { return nil }
         return try? JSONDecoder().decode(State.self, from: data)
     }
-    static func states(_ path: String, target: String? = nil, exact: Bool = false) -> [State] {
+    static func states(_ path: String, target: String? = nil, exact: Bool = false,
+                       table: [Int: LiveProcess]? = nil, saved: [SavedProject]? = nil, runs: [RunRecord]? = nil) -> [State] {
         let store = ProjectStore()
-        let config = (try? store.load())?.first(where: { $0.path == path })
-        let targets = config.map { store.runs($0.id).compactMap(\.targetID) } ?? []
+        let config = (saved ?? (try? store.load()))?.first(where: { $0.path == path })
+        let runRecords = runs ?? (config.map { store.runs($0.id) } ?? [])
+        let targets = runRecords.compactMap(\.targetID)
         let files: [URL]
         if exact || target != nil { files = [stateURL(path, target: target)] }
         else { files = [stateURL(path, target: nil)] + targets.map({ stateURL(path, target: $0) }) }
+        func isAlive(_ process: LiveProcess) -> Bool {
+            if let table {
+                guard process.pid > 1, process.uid == Int(getuid()), let live = table[process.pid] else { return false }
+                return live.signature == process.signature && live.uid == process.uid
+            }
+            return CommandExecution.alive(process)
+        }
         let recorded: [State] = Array(Set(files)).sorted(by: { $0.path < $1.path }).compactMap { file in
             guard let data = ProjectProfiles.data(file), let value = try? JSONDecoder().decode(State.self, from: data) else { return nil }
-            if !CommandExecution.alive(value.supervisor) {
-                guard value.phase == .failed, let config,
-                      store.runs(config.id).contains(where: { $0.token == value.runToken }),
-                      value.child.map({ !CommandExecution.alive($0) }) ?? true else { return nil }
+            if !isAlive(value.supervisor) {
+                guard value.phase == .failed, config != nil,
+                      runRecords.contains(where: { $0.token == value.runToken }),
+                      value.child.map({ !isAlive($0) }) ?? true else { return nil }
                 return value
             }
-            if value.phase == .watching, let child = value.child, !CommandExecution.alive(child) {
+            if value.phase == .watching, let child = value.child, !isAlive(child) {
                 return State(supervisor: value.supervisor, phase: .failed, reason: "运行命令已结束，详情见日志", child: child)
             }
             return value
         }
         // Ordinary Terminal launches have no DevBar supervisor or state writer.
         // Derive command-running status from the verified task receipt instead.
-        let terminal: [State] = (config.map { store.runs($0.id) } ?? []).compactMap { run in
+        let terminal: [State] = runRecords.compactMap { run in
             if let target, run.targetID != target { return nil }
             guard let id = run.launchID, UUID(uuidString: id) != nil,
                   FileManager.default.fileExists(atPath: store.directory.appendingPathComponent("tasks/" + id + "/terminal").path),
-                  let live = try? ProcessTable.read(run.pid)[run.pid], live.signature == run.signature,
+                  let live = table?[run.pid] ?? (try? ProcessTable.read(run.pid)[run.pid]), live.signature == run.signature,
                   live.uid == Int(getuid()), run.exitCode == nil else { return nil }
             return State(supervisor: live, phase: .watching,
                 reason: "Terminal 中的项目命令运行中；热更新由项目自身负责", runToken: run.token)

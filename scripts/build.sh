@@ -19,7 +19,8 @@ cp website/assets/devbar-panel.png "$stage/Contents/Resources/website/assets/"
 cp README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md LICENSE "$stage/Contents/Resources/"
 sips -s format icns icon.png --out "$stage/Contents/Resources/DevBar.icns" >/dev/null
 chmod +x "$stage/Contents/Resources/devbar" "$stage/Contents/Resources/install-cli.sh"
-cat > "$stage/Contents/Info.plist" <<'PLIST'
+release_version="0.16.1-rc.1"
+cat > "$stage/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -28,8 +29,9 @@ cat > "$stage/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>DevBar</string>
 <key>CFBundleIconFile</key><string>DevBar.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.16.0</string>
-<key>CFBundleVersion</key><string>33</string>
+<key>CFBundleShortVersionString</key><string>${release_version%%-*}</string>
+<key>DevBarReleaseVersion</key><string>$release_version</string>
+<key>CFBundleVersion</key><string>34</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>

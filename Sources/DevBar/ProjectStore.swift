@@ -48,6 +48,19 @@ struct ProjectStore {
         return try body()
     }
 
+    /// Per-project lifecycle lock so slow start/stop operations never block
+    /// unrelated projects or global configuration/activity writes.
+    func lockedProject<T>(_ path: String, _ body: () throws -> T) throws -> T {
+        let locks = directory.appendingPathComponent("locks")
+        try FileManager.default.createDirectory(at: locks, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = open(locks.appendingPathComponent(TargetRuntime.key(path) + ".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw failure("无法锁定项目运行状态") }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw failure("项目运行状态暂时不可用") }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
+
     func load() throws -> [SavedProject] {
         let file = directory.appendingPathComponent("projects.json")
         guard FileManager.default.fileExists(atPath: file.path) else { return [] }
@@ -80,7 +93,7 @@ struct ProjectStore {
               project.targetID?.contains("\n") != true else { throw failure("项目记录无效") }
     }
 
-    func save(_ project: SavedProject) throws {
+    func save(_ project: SavedProject, existingOnly: Bool = false) throws {
         try Self.validate(project)
         guard !ProjectProfiles.isApplicationBundlePath(project.path) else {
             throw failure("不能添加应用包或其内部目录，请选择源码项目目录")
@@ -94,7 +107,10 @@ struct ProjectStore {
             if let index = entries.firstIndex(where: { $0.id == project.id || $0.path == project.path }) {
                 guard entries[index].id == project.id else { throw failure("这个目录已经添加") }
                 entries[index] = project
-            } else { entries.append(project) }
+            } else {
+                guard !existingOnly else { throw failure("项目已移除，请重新添加后操作") }
+                entries.append(project)
+            }
             var excluded = try excludedPaths()
             excluded.remove(project.path)
             try write(entries, to: directory.appendingPathComponent("projects.json"))
@@ -115,17 +131,22 @@ struct ProjectStore {
     }
 
     func remove(_ id: String) throws {
-        try locked {
-            let entries = try load()
+        guard let project = try load().first(where: { $0.id == id }) else { return }
+        try lockedProject(project.path) {
             let table = try ProcessTable.read()
-            guard !runs(id).contains(where: { ProjectRunner.active($0, path: entries.first(where: { $0.id == id })?.path ?? "", table: table) }) else {
+            guard !runs(id).contains(where: { ProjectRunner.active($0, path: project.path, table: table) }) else {
                 throw failure("请先停止项目，再移除")
             }
-            var excluded = try excludedPaths()
-            if let project = entries.first(where: { $0.id == id }) { excluded.insert(project.path) }
-            // Persist the opt-out first so a concurrent scan cannot undo removal.
-            try write(excluded.sorted(), to: directory.appendingPathComponent("excluded-projects.json"))
-            try write(entries.filter { $0.id != id }, to: directory.appendingPathComponent("projects.json"))
+            // Acquire the lifecycle lock first so waiting for this project cannot stall unrelated writes.
+            try locked {
+                let entries = try load()
+                guard let current = entries.first(where: { $0.id == id }) else { return }
+                guard current.path == project.path else { throw failure("项目位置已改变，请刷新后重试") }
+                var excluded = try excludedPaths()
+                excluded.insert(project.path)
+                try write(excluded.sorted(), to: directory.appendingPathComponent("excluded-projects.json"))
+                try write(entries.filter { $0.id != id }, to: directory.appendingPathComponent("projects.json"))
+            }
         }
     }
 
@@ -183,6 +204,28 @@ struct ProjectStore {
         }
         if let legacy = run(id) { values.append(legacy) }
         return values
+    }
+
+    /// Batch-read run records for multiple projects with a single directory scan.
+    func runsByProjectID(for ids: Set<String>) -> [String: [RunRecord]] {
+        guard !ids.isEmpty else { return [:] }
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        var result: [String: [RunRecord]] = [:]
+        let decoder = JSONDecoder()
+        for file in files {
+            let name = file.lastPathComponent
+            guard name.hasSuffix(".run.json") else { continue }
+            let id: String
+            if let range = name.range(of: ".target-") {
+                id = String(name[..<range.lowerBound])
+            } else {
+                id = String(name.dropLast(".run.json".count))
+            }
+            guard ids.contains(id), let data = try? Data(contentsOf: file),
+                  let record = try? decoder.decode(RunRecord.self, from: data) else { continue }
+            result[id, default: []].append(record)
+        }
+        return result
     }
 
     /// Explicit project operations, persisted separately from editable project configuration.

@@ -15,7 +15,11 @@ python3 scripts/check-product.py
 
 更新 Pages Actions 时，核对部署步骤及上传产物所依赖的 Action 运行时。部署后查看 GitHub Actions 的告警，确认没有 Node.js 版本弃用提示。
 
-## 制作正式 macOS 安装包
+## 制作 macOS 安装包
+
+在版本标签对应的干净检出中运行 `zsh scripts/package-release.sh`。默认使用 ad-hoc 签名，产物包含版本、架构和 `-adhoc.zip` 后缀，并配有 SHA-256 文件。候选标签形如 `v0.16.1-rc.1`，GitHub Release 标记为预发布。记录实际验收系统版本，在下载页注明未公证及首次打开可能出现的 Gatekeeper 提示。
+
+### 可选的 Developer ID 分发
 
 通过 Developer ID Application 签名并提交 Apple 公证。将公证凭据保存为本机钥匙串 profile。
 
@@ -25,7 +29,7 @@ DEVBAR_NOTARY_PROFILE='已配置的钥匙串 profile' \
 zsh scripts/package-release.sh --notarize
 ```
 
-脚本构建并运行基础检查，验证签名，上传 Apple 公证，装订票据并核对 Gatekeeper。成功后生成 `dist/DevBar-<版本>-<架构>.zip` 和同名 `.sha256`。可以在归档目录运行 `shasum -a 256 -c DevBar-<版本>-<架构>.zip.sha256` 核对下载内容。省略 `--notarize` 时，文件名以 `-unnotarized.zip` 结尾，供内部验证。
+脚本构建并运行基础检查，验证签名，上传 Apple 公证，装订票据并核对 Gatekeeper。成功后生成 `dist/DevBar-<版本>-<架构>.zip` 和同名 `.sha256`。可以在归档目录运行 `shasum -a 256 -c DevBar-<版本>-<架构>.zip.sha256` 核对下载内容。省略 `--notarize` 时，文件名以 `-unnotarized.zip` 结尾，表示使用 Developer ID 签名、未公证。
 
 在每个承诺支持的 CPU 上构建并验收对应产物。用干净账户从实际下载的归档验证首次打开、添加项目、运行与停止、退出后恢复管理、键盘操作及升级后数据保留。验收完成后，上传 ZIP 和校验文件到对应 GitHub Release，再更新官网与 README 的安装入口。
 

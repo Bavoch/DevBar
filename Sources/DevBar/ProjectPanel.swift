@@ -2,6 +2,19 @@ import AppKit
 
 @MainActor
 struct PanelProject {
+    struct RenderSignature: Equatable {
+        let path: String
+        let name: String
+        let detail: String
+        let isRunning: Bool
+        let operation: String?
+        let iconID: ObjectIdentifier?
+        let openEnabled: Bool
+        let controlTitle: String?
+        let controlEnabled: Bool
+        let controlHasAction: Bool
+    }
+
     let path: String
     let name: String
     let detail: String
@@ -11,6 +24,21 @@ struct PanelProject {
     let control: NSMenuItem?
     let more: NSMenu
     var operation: String? = nil
+
+    var renderSignature: RenderSignature {
+        RenderSignature(
+            path: path,
+            name: name,
+            detail: detail,
+            isRunning: isRunning,
+            operation: operation,
+            iconID: icon.map(ObjectIdentifier.init),
+            openEnabled: open?.isEnabled == true,
+            controlTitle: control?.title,
+            controlEnabled: control?.isEnabled == true,
+            controlHasAction: control?.action != nil
+        )
+    }
 }
 
 @MainActor
@@ -97,6 +125,7 @@ private final class PanelButton: NSButton {
     }
 
     func setActionLabel(symbol: String, loading: Bool = false) {
+        subviews.filter { $0 is PanelButtonLabel }.forEach { $0.removeFromSuperview() }
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: 13)
         label.textColor = isEnabled || loading ? .labelColor : .disabledControlTextColor
@@ -177,6 +206,7 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private var models: [PanelProject] = []
     private var pendingStarts: Set<String> = []
     private(set) var visible: [PanelProject] = []
+    private var renderedSignatures: [PanelProject.RenderSignature] = []
     var onAdd: (() -> Void)?
     var onRefresh: (() -> Void)?
     var onMore: ((NSView) -> Void)?
@@ -311,6 +341,19 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
         filter()
     }
 
+    func revealProject(_ path: String) {
+        guard let project = models.first(where: { $0.path == path }) else { return }
+        search.stringValue = ""
+        tabs.selectedSegment = project.isRunning ? 0 : 1
+        filter()
+        layoutSubtreeIfNeeded()
+        if let row = visible.firstIndex(where: { $0.path == path }) {
+            table.scrollRowToVisible(row)
+            let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as? PanelProjectCellView
+            cell?.focusPrimaryAction()
+        }
+    }
+
     private func filter() {
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         tabs.isHidden = models.isEmpty || !query.isEmpty
@@ -333,7 +376,17 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
             emptyHint.stringValue = "可点击右上角刷新重试"
         }
         scroll.isHidden = visible.isEmpty
-        table.reloadData()
+        let nextSignatures = visible.map(\.renderSignature)
+        if nextSignatures == renderedSignatures && table.numberOfRows == visible.count {
+            for row in 0..<visible.count {
+                if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? PanelProjectCellView {
+                    cell.updateActions(visible[row])
+                }
+            }
+        } else {
+            renderedSignatures = nextSignatures
+            table.reloadData()
+        }
         let available = (window?.screen ?? NSScreen.main)?.visibleFrame.height ?? 800
         let maximumHeight = max(160, min(560, available * 0.7))
         let chrome: CGFloat = search.isHidden ? 88 : (tabs.isHidden ? 132 : 176)
@@ -368,79 +421,23 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
     func numberOfRows(in tableView: NSTableView) -> Int { visible.count }
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let model = visible[row]
-        let icon = NSImageView()
-        icon.image = model.icon
-        icon.imageScaling = .scaleProportionallyUpOrDown
-        icon.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 36).isActive = true
-        let name = PanelButton(title: model.name) { button in Self.perform(model.open, anchor: button) }
-        name.constraints.first(where: { $0.firstAttribute == .height })?.constant = 18
-        name.bezelStyle = .inline
-        name.isBordered = false
-        name.font = .systemFont(ofSize: 13, weight: .semibold)
-        name.alignment = .left
-        name.lineBreakMode = .byTruncatingTail
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        name.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        name.isEnabled = model.open?.isEnabled == true
-        let detail = NSTextField(labelWithString: model.detail)
-        detail.font = .systemFont(ofSize: 12)
-        detail.textColor = .secondaryLabelColor
-        detail.lineBreakMode = .byTruncatingHead
-        detail.toolTip = model.detail.hasPrefix("/") || model.detail.hasPrefix("~/") ? model.path : model.detail
-        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        // Unavailable opening is an action state, not a disabled project title.
-        let titleLabel = NSTextField(labelWithString: model.name)
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.textColor = .labelColor
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.toolTip = model.name
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        name.toolTip = "打开 \(model.name)"
-        let titleView: NSView = model.open?.isEnabled == true ? name : titleLabel
-        let labels = NSStackView(views: [titleView, detail])
-        labels.orientation = .vertical
-        labels.alignment = .leading
-        labels.spacing = 3
-        labels.widthAnchor.constraint(greaterThanOrEqualToConstant: 100).isActive = true
-        labels.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        labels.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        titleView.widthAnchor.constraint(equalTo: labels.widthAnchor).isActive = true
-        detail.widthAnchor.constraint(equalTo: labels.widthAnchor).isActive = true
-        let more = PanelButton(title: "\(model.name)的更多操作", symbol: "ellipsis") { button in
-            model.more.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height), in: button)
-        }
-        var views: [NSView] = [icon, labels]
-        if let action = model.control {
-            let loading = model.operation != nil
-            let button = PanelButton(title: model.operation ?? action.title) { sender in Self.perform(action, anchor: sender) }
-            button.widthAnchor.constraint(equalToConstant: 76).isActive = true
-            button.isEnabled = !loading && action.isEnabled && action.action != nil
-            button.setActionLabel(symbol: model.isRunning ? "stop.fill" : "play.fill", loading: loading)
-            views.append(button.actionSurface())
-        }
-        views.append(more.actionSurface())
-        let content = NSStackView(views: views)
-        content.orientation = .horizontal
-        content.distribution = .fill
-        content.alignment = .centerY
-        content.spacing = 10
-        let cell = NSTableCellView()
-        cell.addSubview(content)
-        content.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: cell.trailingAnchor),
-            content.topAnchor.constraint(equalTo: cell.topAnchor),
-            content.bottomAnchor.constraint(equalTo: cell.bottomAnchor),
-        ])
+        let cell = (tableView.makeView(withIdentifier: PanelProjectCellView.identifier, owner: self) as? PanelProjectCellView)
+            ?? PanelProjectCellView()
+        cell.configure(with: visible[row], perform: Self.perform)
         return cell
     }
     private static func perform(_ item: NSMenuItem?, anchor: NSView) {
         guard let item, item.isEnabled else { return }
         if let submenu = item.submenu { submenu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.height), in: anchor) }
         else if let action = item.action { NSApp.sendAction(action, to: item.target, from: item) }
+    }
+
+    func verifyPrimaryAction(path: String, label: String, enabled: Bool, click: Bool = false) {
+        let row = visible.firstIndex { $0.path == path }!
+        let cell = table.view(atColumn: 0, row: row, makeIfNecessary: true) as! PanelProjectCellView
+        let button = cell.primaryAction
+        precondition(button.accessibilityLabel() == label && button.isEnabled == enabled, "Unexpected primary action: " + label)
+        if click { precondition(button.sendAction(button.action, to: button.target)) }
     }
 
     static func verify(output: String? = nil) {
@@ -478,6 +475,11 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
         view.update(models, running: 1, error: nil, scanning: false)
         precondition(view.tabs.selectedSegment == 1 && view.pendingStarts.isEmpty,
                      "Failed launches must stay in the stopped tab and clear the pending transition")
+        view.search.stringValue = "unrelated"; view.filter()
+        view.revealProject("/api")
+        precondition(view.search.stringValue.isEmpty && view.visible.map(\.path) == ["/api"])
+        view.revealProject("/web")
+        precondition(view.visible.map(\.path) == ["/web"])
         view.search.stringValue = "WEB"; view.filter()
         precondition(view.visible.map(\.path) == ["/web"] && view.tabs.isHidden)
         view.tabs.selectedSegment = 0; view.tabChanged()
@@ -612,6 +614,150 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
 
 /// Layout previews use an opaque semantic backing because bitmap caching cannot
 /// reproduce WindowServer's live backdrop/refraction. The app itself stays glass.
+@MainActor
+private final class PanelProjectCellView: NSTableCellView {
+    static let identifier = NSUserInterfaceItemIdentifier("project-row")
+    private let iconView = NSImageView()
+    private let labels = NSStackView()
+    private let titleButton: PanelButton
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let detailLabel = NSTextField(labelWithString: "")
+    private let controlButton: PanelButton
+    private let moreButton: PanelButton
+    private let content = NSStackView()
+    private var currentModel: PanelProject?
+    private var performAction: ((NSMenuItem?, NSView) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        titleButton = PanelButton(title: "") { _ in }
+        controlButton = PanelButton(title: "") { _ in }
+        moreButton = PanelButton(title: "", symbol: "ellipsis") { _ in }
+        super.init(frame: frameRect)
+        identifier = Self.identifier
+
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 36).isActive = true
+
+        titleButton.constraints.first(where: { $0.firstAttribute == .height })?.constant = 18
+        titleButton.bezelStyle = .inline
+        titleButton.isBordered = false
+        titleButton.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleButton.alignment = .left
+        titleButton.lineBreakMode = .byTruncatingTail
+        titleButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleButton.handler = { [weak self] button in
+            guard let self, let model = self.currentModel else { return }
+            self.performAction?(model.open, button)
+        }
+
+        // Unavailable opening is an action state, not a disabled project title.
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        detailLabel.font = .systemFont(ofSize: 12)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.lineBreakMode = .byTruncatingHead
+        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 3
+        labels.detachesHiddenViews = true
+        labels.widthAnchor.constraint(greaterThanOrEqualToConstant: 100).isActive = true
+        labels.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        labels.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        labels.addArrangedSubview(titleButton)
+        labels.addArrangedSubview(titleLabel)
+        labels.addArrangedSubview(detailLabel)
+        titleButton.widthAnchor.constraint(equalTo: labels.widthAnchor).isActive = true
+        titleLabel.widthAnchor.constraint(equalTo: labels.widthAnchor).isActive = true
+        detailLabel.widthAnchor.constraint(equalTo: labels.widthAnchor).isActive = true
+
+        _ = controlButton.actionSurface()
+        controlButton.widthAnchor.constraint(equalToConstant: 76).isActive = true
+        controlButton.handler = { [weak self] button in
+            guard let self, let model = self.currentModel else { return }
+            self.performAction?(model.control, button)
+        }
+
+        _ = moreButton.actionSurface()
+        moreButton.handler = { [weak self] button in
+            guard let self, let model = self.currentModel else { return }
+            model.more.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height), in: button)
+        }
+
+        content.orientation = .horizontal
+        content.distribution = .fill
+        content.alignment = .centerY
+        content.spacing = 10
+        content.detachesHiddenViews = true
+        content.addArrangedSubview(iconView)
+        content.addArrangedSubview(labels)
+        content.addArrangedSubview(controlButton)
+        content.addArrangedSubview(moreButton)
+
+        addSubview(content)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor),
+            content.topAnchor.constraint(equalTo: topAnchor),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    var primaryAction: NSButton { controlButton }
+
+    func focusPrimaryAction() {
+        if !controlButton.isHidden && controlButton.isEnabled { window?.makeFirstResponder(controlButton) }
+    }
+
+    func updateActions(_ model: PanelProject) {
+        currentModel = model
+    }
+
+    func configure(with model: PanelProject, perform: @escaping (NSMenuItem?, NSView) -> Void) {
+        currentModel = model
+        performAction = perform
+        iconView.image = model.icon
+        let canOpen = model.open?.isEnabled == true
+        titleButton.isHidden = !canOpen
+        titleLabel.isHidden = canOpen
+        if canOpen {
+            titleButton.title = model.name
+            titleButton.isEnabled = true
+            titleButton.toolTip = "打开 \(model.name)"
+            titleButton.setAccessibilityLabel(model.name)
+        } else {
+            titleLabel.stringValue = model.name
+            titleLabel.toolTip = model.name
+        }
+        detailLabel.stringValue = model.detail
+        detailLabel.toolTip = model.detail.hasPrefix("/") || model.detail.hasPrefix("~/") ? model.path : model.detail
+        moreButton.toolTip = "\(model.name)的更多操作"
+        moreButton.setAccessibilityLabel("\(model.name)的更多操作")
+
+        if let action = model.control {
+            let canStopWhileStarting = model.operation == "启动中" && action.isEnabled && action.action != nil
+            let loading = model.operation != nil && !canStopWhileStarting
+            let label = loading ? (model.operation ?? action.title) : action.title
+            controlButton.isHidden = false
+            controlButton.title = label
+            controlButton.toolTip = label
+            controlButton.setAccessibilityLabel(label)
+            controlButton.isEnabled = !loading && action.isEnabled && action.action != nil
+            controlButton.setActionLabel(symbol: model.isRunning || canStopWhileStarting ? "stop.fill" : "play.fill", loading: loading)
+        } else {
+            controlButton.isHidden = true
+        }
+    }
+}
+
 @MainActor
 enum PanelPreview {
     static func write(_ view: NSView, path: String) {

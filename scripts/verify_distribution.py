@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory(prefix='Relocated product ',dir=ROOT/'work') as
     import plistlib
     info=plistlib.loads((app/'Contents/Info.plist').read_bytes())
     version=subprocess.check_output([str(wrapper),'--version'],text=True).strip()
-    assert version == f"DevBar {info['CFBundleShortVersionString']} ({info['CFBundleVersion']})",version
+    assert version == f"DevBar {info['DevBarReleaseVersion']} ({info['CFBundleVersion']})",version
     for document in ('README.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'SECURITY.md', 'LICENSE'):
         assert (app/'Contents/Resources'/document).is_file(), document
     icon = app/'Contents/Resources'/info['CFBundleIconFile']

@@ -150,8 +150,16 @@ enum DesktopApplications {
         return runtime.map { DesktopTarget(runtime: $0, identifier: id) }
     }
 
+    private static let buildsCacheLock = NSLock()
+    private static var buildsCache: [String: (Date, [URL])] = [:]
+
     static func localBuilds(path: String, identifier: String?) -> [URL] {
         let root = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath()
+        let cacheKey = root.path + "\n" + (identifier ?? "")
+        buildsCacheLock.lock()
+        let cached = buildsCache[cacheKey]
+        buildsCacheLock.unlock()
+        if let cached, Date().timeIntervalSince(cached.0) < 10 { return cached.1 }
         var built: [URL] = []
         let outputRoots = ["out", "dist", "build", "outputs", "release", "target/debug/bundle", "target/release/bundle",
                            "src-tauri/target/debug/bundle", "src-tauri/target/release/bundle", ".build/apple/Products"]
@@ -170,7 +178,12 @@ enum DesktopApplications {
                 else if file.pathComponents.count - base.pathComponents.count >= 3 { enumerator.skipDescendants() }
             }
         }
-        return built.filter { bundle($0, identifier: identifier) != nil }.sorted { $0.path < $1.path }
+        let result = built.filter { bundle($0, identifier: identifier) != nil }.sorted { $0.path < $1.path }
+        buildsCacheLock.lock()
+        if buildsCache.count > 256 { buildsCache.removeAll(keepingCapacity: true) }
+        buildsCache[cacheKey] = (Date(), result)
+        buildsCacheLock.unlock()
+        return result
     }
 
     static func verify() throws {

@@ -40,32 +40,42 @@ enum EntryPointSelector {
         return nil
     }
 
-    private static func captures(_ pattern: String, in text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+    private static let declaredPortsRegex = try! NSRegularExpression(pattern: #"(?:^|\s)(?:--port(?:=|\s+)|-p(?:=|\s+)?)(\d+)(?=\s|$)"#)
+    private static let workerPortsRegex = try! NSRegularExpression(pattern: #"(?:^|\s)--socket-addr(?:=|\s+)entry=(?:\[[^\]]+\]|[^:\s]+):(\d+)(?=\s|$)"#)
+    private static let debugOverridesRegex = try! NSRegularExpression(pattern: #"(?:^|\s)--(?:remote-debugging-port|inspect-port|debug-port|inspector-addr)(?:=|\s+)([^\s]+)"#)
+    private static let debugAddressesRegex = try! NSRegularExpression(pattern: #"(?:^|\s)--inspect(?:-brk|-wait)?=([^\s]+)"#)
+    private static let debugDefaultRegex = try! NSRegularExpression(pattern: #"(?:^|\s)--inspect(?:-brk|-wait)?(?=\s|$)"#)
+    private static let hermesServeRegex = try! NSRegularExpression(pattern: #"(?:^|[\s/])hermes\s+serve(?=\s|$)"#)
+    private static let remoteDebugZeroRegex = try! NSRegularExpression(pattern: #"--remote-debugging-port(?:=|\s+)0(?=\s|$)"#)
+
+    private static func captures(_ regex: NSRegularExpression, in text: String) -> [String] {
+        regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
             Range($0.range(at: 1), in: text).map { String(text[$0]) }
         }
     }
 
+    private static func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
+        regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
     static func declaredPorts(_ command: String) -> Set<Int> {
-        Set(captures(#"(?:^|\s)(?:--port(?:=|\s+)|-p(?:=|\s+)?)(\d+)(?=\s|$)"#, in: command)
+        Set(captures(declaredPortsRegex, in: command)
             .compactMap(Int.init).filter { (1...65535).contains($0) })
     }
 
     static func workerPorts(_ command: String) -> Set<Int> {
-        Set(captures(#"(?:^|\s)--socket-addr(?:=|\s+)entry=(?:\[[^\]]+\]|[^:\s]+):(\d+)(?=\s|$)"#, in: command)
+        Set(captures(workerPortsRegex, in: command)
             .compactMap(Int.init).filter { (1...65535).contains($0) })
     }
 
     static func debugPorts(_ command: String) -> Set<Int> {
         var ports = Set<Int>()
-        let overrides = captures(#"(?:^|\s)--(?:remote-debugging-port|inspect-port|debug-port|inspector-addr)(?:=|\s+)([^\s]+)"#, in: command)
-        let addresses = captures(#"(?:^|\s)--inspect(?:-brk|-wait)?=([^\s]+)"#, in: command)
+        let overrides = captures(debugOverridesRegex, in: command)
+        let addresses = captures(debugAddressesRegex, in: command)
         for value in overrides + addresses {
             if let port = Int(value.split(separator: ":").last ?? "") { ports.insert(port) }
         }
-        if overrides.isEmpty, addresses.isEmpty,
-           command.range(of: #"(?:^|\s)--inspect(?:-brk|-wait)?(?=\s|$)"#, options: .regularExpression) != nil { ports.insert(9229) }
+        if overrides.isEmpty, addresses.isEmpty, matches(debugDefaultRegex, in: command) { ports.insert(9229) }
         return ports.filter { (1...65535).contains($0) }
     }
 
@@ -82,7 +92,7 @@ enum EntryPointSelector {
                 results.append(PortAssessment(listener: endpoint, role: role, reason: reason))
             }
             guard process.category == .project else { add(.tool, "辅助进程"); continue }
-            if command.range(of: #"(?:^|[\s/])hermes\s+serve(?=\s|$)"#, options: .regularExpression) != nil {
+            if matches(hermesServeRegex, in: command) {
                 add(.api, "Hermes 无网页界面的后端服务"); continue
             }
             if process.label == "插件会话" { add(.debug, "插件测试浏览器的内部调试监听"); continue }
@@ -129,7 +139,7 @@ enum EntryPointSelector {
             let observation = probe(listener)
             switch observation.kind {
             case .page:
-                if command.range(of: #"--remote-debugging-port(?:=|\s+)0(?=\s|$)"#, options: .regularExpression) != nil {
+                if matches(remoteDebugZeroRegex, in: command) {
                     add(.unknown, "含动态浏览器调试绑定，页面用途待确认", observation.scheme)
                 } else { add(.webpage, "已确认 HTML 页面或页面跳转", observation.scheme) }
             case .api: add(.api, "已确认 JSON 接口", observation.scheme)
@@ -243,10 +253,24 @@ private struct HeaderResponse {
     let location: String?
 }
 
-private final class HeaderProbe: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+private final class HeaderProbePool: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = HeaderProbePool()
+    private final class Pending {
+        let ready = DispatchSemaphore(value: 0)
+        var response: HeaderResponse?
+        var signaled = false
+    }
     private let lock = NSLock()
-    private let ready = DispatchSemaphore(value: 0)
-    private var response: HeaderResponse?
+    private var tasks: [Int: Pending] = [:]
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.connectionProxyDictionary = [:]
+        config.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
@@ -254,37 +278,47 @@ private final class HeaderProbe: NSObject, URLSessionDataDelegate, @unchecked Se
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         if let http = response as? HTTPURLResponse {
-            lock.lock()
-            self.response = HeaderResponse(status: http.statusCode,
+            let parsed = HeaderResponse(status: http.statusCode,
                 type: (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().components(separatedBy: ";")[0].trimmingCharacters(in: .whitespaces),
                 location: http.value(forHTTPHeaderField: "Location"))
+            lock.lock()
+            if let pending = tasks[dataTask.taskIdentifier] {
+                pending.response = parsed
+                if !pending.signaled { pending.signaled = true; pending.ready.signal() }
+            }
             lock.unlock()
         }
         // GET is only a fallback for servers without HEAD; response bodies are never read.
         completionHandler(.cancel)
-        ready.signal()
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) { ready.signal() }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        if let pending = tasks.removeValue(forKey: task.taskIdentifier), !pending.signaled {
+            pending.signaled = true
+            pending.ready.signal()
+        }
+        lock.unlock()
+    }
 
     func read(_ url: URL, method: String, timeout: Double = 1.5) -> HeaderResponse? {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.connectionProxyDictionary = [:]
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = method
-        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("text/html, application/xhtml+xml, application/json;q=0.8, */*;q=0.5", forHTTPHeaderField: "Accept")
-        session.dataTask(with: request).resume()
-        _ = ready.wait(timeout: .now() + timeout + 0.1)
-        lock.lock(); defer { lock.unlock() }
-        return response
+        let pending = Pending()
+        let task = session.dataTask(with: request)
+        lock.lock()
+        tasks[task.taskIdentifier] = pending
+        lock.unlock()
+        task.resume()
+        if pending.ready.wait(timeout: .now() + timeout + 0.1) == .timedOut {
+            task.cancel()
+        }
+        lock.lock()
+        let result = pending.response
+        tasks.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        return result
     }
 }
 
@@ -323,9 +357,15 @@ enum LocalWebProbe {
         var result = HTTPObservation(kind: .unknown)
         for scheme in ["http", "https"] {
             let url = URL(string: "\(scheme)://localhost:\(listener.port)" + (listener.path ?? ""))!
-            // 慢启动的服务首次可能来不及应答，无响应时立即补探一次。
-            guard var header = HeaderProbe().read(url, method: "HEAD") ?? HeaderProbe().read(url, method: "HEAD") else { continue }
-            if [405, 501].contains(header.status), let fallback = HeaderProbe().read(url, method: "GET") { header = fallback }
+            let timeout = scheme == "http" ? 1.5 : 1.0
+            let started = ProcessInfo.processInfo.systemUptime
+            var header = HeaderProbePool.shared.read(url, method: "HEAD", timeout: timeout)
+            // Retry once only on fast failure (e.g. slow-starting server reset), not after a full non-HTTP timeout.
+            if header == nil, scheme == "http", ProcessInfo.processInfo.systemUptime - started < 0.5 {
+                header = HeaderProbePool.shared.read(url, method: "HEAD", timeout: timeout)
+            }
+            guard var header else { continue }
+            if [405, 501].contains(header.status), let fallback = HeaderProbePool.shared.read(url, method: "GET", timeout: timeout) { header = fallback }
             result = HTTPObservation(kind: classify(status: header.status, type: header.type, location: header.location), scheme: scheme,
                 htmlError: (500..<600).contains(header.status) && ["text/html", "application/xhtml+xml"].contains(header.type))
             // Some HTTPS servers answer a plaintext request with HTTP 400.
@@ -341,8 +381,8 @@ enum LocalWebProbe {
 
     static func confirmsPage(_ url: URL) -> Bool {
         guard ["http", "https"].contains(url.scheme), ["127.0.0.1", "localhost", "::1", "[::1]"].contains(url.host),
-              var header = HeaderProbe().read(url, method: "HEAD", timeout: 5) else { return false }
-        if [405, 501].contains(header.status), let fallback = HeaderProbe().read(url, method: "GET", timeout: 5) { header = fallback }
+              var header = HeaderProbePool.shared.read(url, method: "HEAD", timeout: 5) else { return false }
+        if [405, 501].contains(header.status), let fallback = HeaderProbePool.shared.read(url, method: "GET", timeout: 5) { header = fallback }
         return classify(status: header.status, type: header.type, location: header.location) == .page
     }
 

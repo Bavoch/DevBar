@@ -100,14 +100,52 @@ enum LaunchIsolation {
         return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    static func wait(_ process: LiveProcess) -> Int {
-        while CommandExecution.alive(process) { CommandExecution.pump() }
-        if let id = process.launchID, FileManager.default.fileExists(atPath: folder(id).appendingPathComponent("terminal").path) {
-            let deadline = Date().addingTimeInterval(2)
-            while exitCode(process) == nil && Date() < deadline { CommandExecution.pump(0.05) }
+    private static let exitQueue = DispatchQueue(label: "local.devbar.process-exit", qos: .utility)
+
+    /// Observe process exit via kqueue EVFILT_PROC instead of polling `ps` in a loop.
+    static func watchExit(_ process: LiveProcess, onExit: @escaping (Int) -> Void) {
+        func finish() {
+            if let id = process.launchID, FileManager.default.fileExists(atPath: folder(id).appendingPathComponent("terminal").path) {
+                let deadline = Date().addingTimeInterval(2)
+                while exitCode(process) == nil && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+            }
+            let code = exitCode(process) ?? 143
+            cleanup(process)
+            DispatchQueue.global(qos: .utility).async { onExit(code) }
         }
-        let code = exitCode(process) ?? 143
-        cleanup(process)
+        guard process.pid > 1, CommandExecution.alive(process) else {
+            exitQueue.async(execute: finish)
+            return
+        }
+        exitQueue.async {
+            var source: DispatchSourceProcess? = DispatchSource.makeProcessSource(identifier: pid_t(process.pid), eventMask: .exit, queue: exitQueue)
+            var handled = false
+            source?.setEventHandler {
+                guard !handled else { return }
+                handled = true
+                source?.cancel()
+                source = nil
+                finish()
+            }
+            source?.setCancelHandler { source = nil }
+            source?.resume()
+            if !handled, !CommandExecution.alive(process) {
+                handled = true
+                source?.cancel()
+                source = nil
+                finish()
+            }
+        }
+    }
+
+    static func wait(_ process: LiveProcess) -> Int {
+        let done = DispatchSemaphore(value: 0)
+        var code = 143
+        watchExit(process) { exitCode in
+            code = exitCode
+            done.signal()
+        }
+        done.wait()
         return code
     }
 

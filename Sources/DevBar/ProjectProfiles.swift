@@ -470,9 +470,10 @@ enum ProjectProfiles {
         let prefix = "cd " + quote(relative) + " && "
         return target.command.hasPrefix(prefix) ? String(target.command.dropFirst(prefix.count)) : target.command
     }
+    private static let shellWordsRegex = try! NSRegularExpression(pattern: #"(?:[^\s"'\\]+|"(?:[^"\\]|\\.)*"|'[^']*')+"#)
+
     static func shellWords(_ text: String) -> [String]? {
-        guard let regex = try? NSRegularExpression(pattern: #"(?:[^\s"'\\]+|"(?:[^"\\]|\\.)*"|'[^']*')+"#) else { return nil }
-        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        let matches = shellWordsRegex.matches(in: text, range: NSRange(text.startIndex..., in: text))
         var values: [String] = []; var cursor = text.startIndex
         for match in matches {
             guard let range = Range(match.range, in: text), text[cursor..<range.lowerBound].allSatisfy(\.isWhitespace) else { return nil }

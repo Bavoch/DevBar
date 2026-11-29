@@ -15,20 +15,30 @@ final class ProjectIconLoader: @unchecked Sendable {
     private let lock = NSLock()
 
     func load(paths: [String]) -> [String: ProjectIconAsset] {
-        lock.lock()
-        defer { lock.unlock() }
         let active = Set(paths)
-        cache = cache.filter { active.contains($0.key) }
+        let now = Date()
         var result: [String: ProjectIconAsset] = [:]
+        var missing: [String] = []
+        lock.lock()
+        cache = cache.filter { active.contains($0.key) }
         for path in active {
-            if let entry = cache[path], Date().timeIntervalSince(entry.checked) < 30 {
+            if let entry = cache[path], now.timeIntervalSince(entry.checked) < 30 {
                 result[path] = entry.asset
             } else {
-                let asset = ProjectIconResolver.resolve(path)
-                cache[path] = Entry(checked: Date(), asset: asset)
-                result[path] = asset
+                missing.append(path)
             }
         }
+        lock.unlock()
+        guard !missing.isEmpty else { return result }
+        var resolved: [String: Entry] = [:]
+        for path in missing {
+            let asset = ProjectIconResolver.resolve(path)
+            resolved[path] = Entry(checked: Date(), asset: asset)
+            result[path] = asset
+        }
+        lock.lock()
+        for (path, entry) in resolved { cache[path] = entry }
+        lock.unlock()
         return result
     }
 }

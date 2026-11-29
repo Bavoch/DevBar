@@ -213,7 +213,7 @@ enum ProjectRunner {
             guard targets.count == 1, let target = targets.first else { throw failure("项目有多个运行方式，请在更多菜单中选择") }
             project.command = target.command
             project.targetID = target.id
-            try store.save(project)
+            try store.save(project, existingOnly: true)
         }
         let profile = ProjectProfiles.profile(project.path)
         if let id = project.targetID, !profile.targets.contains(where: { $0.id == id }) {
@@ -264,7 +264,10 @@ enum ProjectRunner {
             external = try Discovery.scan(knownPaths: known + [project.path], light: true, onlyPaths: [project.path])
                 .contains { $0.path == project.path && ($0.processes.contains(where: \.canStop) || $0.session != nil) }
         }
-        try store.locked {
+        try store.lockedProject(project.path) {
+            guard try store.load().contains(where: { $0.id == project.id && $0.path == project.path }) else {
+                throw failure("项目已移除，请重新添加后运行")
+            }
             let table = try ProcessTable.read()
             guard store.targetRun(project.id, targetID).map({ active($0, path: project.path, table: table) }) != true else { throw failure("此运行目标已经运行") }
             guard store.run(project.id).map({ active($0, path: project.path, table: table) }) != true else { throw failure("旧版运行会话尚未停止，请先停止它再启动其他目标") }
@@ -288,9 +291,8 @@ enum ProjectRunner {
             let run = RunRecord(token: token, pid: identity.pid, signature: identity.signature, startedAt: Date(), exitCode: nil, launchID: identity.launchID, targetID: targetID)
             do { try store.write(run, to: store.targetRunURL(project.id, targetID)) }
             catch { try? CommandExecution.stop(identity, force: true); throw error }
-            DispatchQueue.global(qos: .utility).async {
-                let code = LaunchIsolation.wait(identity)
-                try? store.locked {
+            LaunchIsolation.watchExit(identity) { code in
+                try? store.lockedProject(project.path) {
                     guard var current = store.targetRun(project.id, targetID), current.token == run.token else { return }
                     current.exitCode = code
                     try store.write(current, to: store.targetRunURL(project.id, targetID))
@@ -327,7 +329,7 @@ enum ProjectRunner {
         let hasActive = saved.first(where: { $0.path == path }).map { config in store.runs(config.id).contains { active($0, path: path, table: table) } } ?? false
         let observed = (targetID == nil || observeUnmanaged) && !hasActive
             ? try Discovery.scan(knownPaths: [path], light: true, onlyPaths: [path]).first { $0.path == path } : nil
-        let result = try store.locked { try stopLocked(path: path, store: store, targetID: targetID, grace: grace, observed: observed) }
+        let result = try store.lockedProject(path) { try stopLocked(path: path, store: store, targetID: targetID, grace: grace, observed: observed) }
         try? store.recordActivity(path: path)
         return result
     }

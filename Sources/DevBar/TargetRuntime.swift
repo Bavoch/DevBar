@@ -260,7 +260,25 @@ enum TargetRuntime {
     }
 
     static func waitFor(_ pid: Int, signature: String) {
-        while (try? ProcessTable.read(pid)[pid]?.signature) == signature { Thread.sleep(forTimeInterval: 0.5) }
+        guard pid > 1, (try? ProcessTable.read(pid)[pid]?.signature) == signature else { return }
+        let queue = DispatchQueue(label: "local.devbar.target-wait", qos: .utility)
+        let done = DispatchSemaphore(value: 0)
+        var source: DispatchSourceProcess? = DispatchSource.makeProcessSource(identifier: pid_t(pid), eventMask: .exit, queue: queue)
+        var signaled = false
+        func complete() {
+            guard !signaled else { return }
+            signaled = true
+            source?.cancel()
+            source = nil
+            done.signal()
+        }
+        source?.setEventHandler { complete() }
+        source?.setCancelHandler { source = nil }
+        source?.resume()
+        queue.async {
+            if (try? ProcessTable.read(pid)[pid]?.signature) != signature { complete() }
+        }
+        done.wait()
     }
     static func simulator() throws -> String {
         let text = try run("/usr/bin/xcrun", ["simctl", "list", "devices", "available", "-j"], capture: true)

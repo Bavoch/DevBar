@@ -20,8 +20,9 @@ struct RuntimeFreshness: Codable, Equatable {
 enum RuntimeFreshnessInspector {
     /// A waiting supervisor is not a running project. Aggregate target phases so
     /// a failed sibling cannot hide a healthy target.
-    static func inspect(_ project: Project, persist: Bool) -> RuntimeFreshness? {
-        let sessions = DevelopmentRuntime.states(project.path)
+    static func inspect(_ project: Project, persist: Bool,
+                        table: [Int: LiveProcess]? = nil, saved: [SavedProject]? = nil, runs: [RunRecord]? = nil) -> RuntimeFreshness? {
+        let sessions = DevelopmentRuntime.states(project.path, table: table, saved: saved, runs: runs)
         if let session = sessions.first(where: { $0.phase == .watching }) {
             return RuntimeFreshness(state: .current, reason: session.reason)
         }

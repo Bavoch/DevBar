@@ -1,7 +1,8 @@
 import Foundation
 
-final class LocalHTTP: NSObject, URLSessionDataDelegate {
+final class LocalHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
+    private let ready = DispatchSemaphore(value: 0)
     private var contents = Data()
     private var result: Result<Data, Error>?
 
@@ -24,13 +25,14 @@ final class LocalHTTP: NSObject, URLSessionDataDelegate {
         request.httpMethod = method
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         session.dataTask(with: request).resume()
-        let deadline = Date().addingTimeInterval(6)
-        while Date() < deadline {
-            reader.lock.lock(); let result = reader.result; reader.lock.unlock()
-            if let result { return try result.get() }
-            CommandExecution.pump(0.02)
+        guard reader.ready.wait(timeout: .now() + 6) == .success else {
+            throw failure("本地探针请求超时")
         }
-        throw failure("本地探针请求超时")
+        reader.lock.lock()
+        let outcome = reader.result
+        reader.lock.unlock()
+        guard let outcome else { throw failure("本地探针请求超时") }
+        return try outcome.get()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
@@ -47,7 +49,9 @@ final class LocalHTTP: NSObject, URLSessionDataDelegate {
         contents.append(data)
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         if result == nil { result = error.map { .failure($0) } ?? .success(contents) }
+        lock.unlock()
+        ready.signal()
     }
 }
