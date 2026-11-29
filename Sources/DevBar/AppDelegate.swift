@@ -700,7 +700,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         func wait(_ reason: String, until condition: () -> Bool) {
             let deadline = Date().addingTimeInterval(30)
             while !condition() && Date() < deadline { CommandExecution.pump(0.02) }
-            precondition(condition(), reason)
+            if !condition() {
+                let model = panel.visible.first { $0.path == config.path }
+                fputs("Lifecycle timeout: " + reason + "; window=\(panelWindow.isVisible), row=\(model?.detail ?? "missing"), " +
+                      "operation=\(operations[config.path] ?? "idle"), pendingOpen=\(pendingOpens[config.path] != nil), " +
+                      "active=\(presentation.activeTargets[config.path] ?? []), message=\(messages[config.path] ?? "")\n", stderr)
+                preconditionFailure(reason)
+            }
         }
         preparePanel()
         panelWindow.setFrameOrigin(NSPoint(x: -30000, y: -30000))

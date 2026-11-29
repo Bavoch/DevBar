@@ -41,7 +41,10 @@ with tempfile.TemporaryDirectory(prefix="Project lifecycle ", dir=ROOT / "work")
     queued = []
     try:
         ui = cli("--self-test-added-project", str(project), check=False)
-        assert ui.returncode == 0, (ui.returncode, ui.stdout, ui.stderr)
+        if ui.returncode != 0:
+            for log in state.glob("*.log"):
+                print(log.read_text(errors="replace")[-4000:], flush=True)
+            raise AssertionError((ui.returncode, ui.stdout, ui.stderr))
         print(ui.stdout.strip(), flush=True)
         ident = json.loads(cli("--list-projects").stdout)[0]["id"]
         cli("--start-project", ident)
