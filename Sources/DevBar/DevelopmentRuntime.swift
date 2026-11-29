@@ -223,23 +223,35 @@ enum DevelopmentRuntime {
             }
         }
         var stopping = false
-        let signals = [SIGTERM, SIGINT].map { number -> DispatchSourceSignal in
-            signal(number, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
-            source.setEventHandler { stopping = true }; source.resume(); return source
-        }
-        defer { signals.forEach { $0.cancel() } }
-        // The command runs in its own system job, with no DevBar executable
-        // in its ancestry. Do not inject runners, signing or framework settings.
-        try record(.starting, "正在启动项目开发命令…")
-        child = try LaunchIsolation.spawn(executable: "/bin/zsh",
-            arguments: ["-lc", CommandExecution.bootstrap, "DevBar development", root.path, command],
-            directory: root.path, log: log, errorLog: nil,
-            environment: ["DEVBAR_PROJECT_PATH": root.path, "DEVBAR_DEVELOPMENT": "1"])
+        var signals: [DispatchSourceSignal] = []
         defer {
             if let child { try? CommandExecution.stop(child, force: true) }
             try? drain()
             if stopping { try? FileManager.default.removeItem(at: file) }
+            signals.forEach { $0.cancel() }
+        }
+        let store = ProjectStore()
+        // Stop must either see the child receipt or prevent the separate launchd
+        // job from starting. Leave SIGTERM at its default while waiting for this lock.
+        try store.lockedProject(root.path) {
+            if let token = ProcessInfo.processInfo.environment["DEVBAR_RUN_TOKEN"] {
+                guard let project = try store.load().first(where: { $0.path == root.path }),
+                      store.runs(project.id).contains(where: { $0.token == token && $0.pid == identity.parent }) else {
+                    throw failure("启动请求已失效")
+                }
+            }
+            signals = [SIGTERM, SIGINT].map { number in
+                signal(number, SIG_IGN)
+                let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+                source.setEventHandler { stopping = true }
+                source.resume()
+                return source
+            }
+            child = try LaunchIsolation.spawn(executable: "/bin/zsh",
+                arguments: ["-lc", CommandExecution.bootstrap, "DevBar development", root.path, command],
+                directory: root.path, log: log, errorLog: nil,
+                environment: ["DEVBAR_PROJECT_PATH": root.path, "DEVBAR_DEVELOPMENT": "1"])
+            try record(.starting, "正在启动项目开发命令…")
         }
         let kind = LaunchTarget.Kind(rawValue: ProcessInfo.processInfo.environment["DEVBAR_TARGET_KIND"] ?? "")
         let check = readiness(command, kind: kind, root: root)

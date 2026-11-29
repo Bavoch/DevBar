@@ -33,7 +33,10 @@ with tempfile.TemporaryDirectory(prefix="Project lifecycle ", dir=ROOT / "work")
     (project / "server.js").write_text("setInterval(() => {}, 1000);\n")
 
     def cli(*args, check=True):
-        return subprocess.run([APP, *args], env=env, capture_output=True, text=True, check=check, timeout=100)
+        result = subprocess.run([APP, *args], env=env, capture_output=True, text=True, timeout=100)
+        if check and result.returncode:
+            raise AssertionError((args, result.returncode, result.stderr))
+        return result
 
     def begin(*args):
         return subprocess.Popen([APP, *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

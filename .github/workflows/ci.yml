@@ -11,7 +11,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: checks-${{ github.ref }}
+  group: checks-${{ github.ref }}-${{ inputs.verify_download || false }}
   cancel-in-progress: true
 jobs:
   macos:

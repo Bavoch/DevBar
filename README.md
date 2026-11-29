@@ -8,7 +8,7 @@ DevBar 是 macOS 菜单栏里的本地项目启动器。把用 AI 做的网站�
 
 ## 安装
 
-Apple Silicon 用户可从 [v0.16.1-rc.1 候选发布](https://github.com/Bavoch/DevBar/releases/tag/v0.16.1-rc.1) 下载 ZIP 与同名 SHA-256 文件。解压后将 DevBar 拖入「应用程序」。这个构建使用 ad-hoc 签名，未获 Apple 公证，首次打开可能被 Gatekeeper 拦截；确认来源和校验和后，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
+Apple Silicon 用户可从 [v0.16.1-rc.2 候选发布](https://github.com/Bavoch/DevBar/releases/tag/v0.16.1-rc.2) 下载 ZIP 与同名 SHA-256 文件。解压后将 DevBar 拖入「应用程序」。这个构建使用 ad-hoc 签名，未获 Apple 公证，首次打开可能被 Gatekeeper 拦截；确认来源和校验和后，可在「系统设置 → 隐私与安全性」中选择「仍要打开」。
 
 稳定版 v0.16.0 提供源码。需要 macOS 13 或更新版本，以及 Swift 5.9 或更新版本的 Xcode Command Line Tools。
 

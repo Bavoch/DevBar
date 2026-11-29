@@ -399,15 +399,19 @@ enum ProjectRunner {
                     && current[process.pid]?.signature == process.signature && current[process.pid]?.uid == process.uid
                     && current[process.pid]?.executable == process.executable
             }
-            if let group = ownedGroup, let root = targets[group], matches(root), current[group]?.group == group {
-                for process in targets.values where process.group != group && matches(process) {
-                    guard kill(pid_t(process.pid), signal) == 0 || errno == ESRCH else { throw failure("没有权限停止项目") }
-                }
+            // The inner launchd job can fork after the snapshot. Signal its
+            // private group only while the recorded group leader still matches.
+            let childGroup = retained.flatMap { $0.launchID != nil && $0.pid == $0.group ? $0.group : nil }
+            let groups = [childGroup, ownedGroup].compactMap { $0 }.filter { group in
+                guard let root = targets[group] else { return false }
+                return matches(root) && current[group]?.group == group
+            }
+            for process in targets.values.sorted(by: { $0.pid > $1.pid })
+                where !groups.contains(process.group) && matches(process) {
+                guard kill(pid_t(process.pid), signal) == 0 || errno == ESRCH else { throw failure("没有权限停止项目") }
+            }
+            for group in groups {
                 guard kill(-pid_t(group), signal) == 0 || errno == ESRCH else { throw failure("没有权限停止项目") }
-            } else {
-                for process in targets.values.sorted(by: { $0.pid > $1.pid }) where matches(process) {
-                    guard kill(pid_t(process.pid), signal) == 0 || errno == ESRCH else { throw failure("没有权限停止项目") }
-                }
             }
         }
 
