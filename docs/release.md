@@ -17,7 +17,7 @@ python3 scripts/check-product.py
 
 ## 制作 macOS 安装包
 
-在版本标签对应的干净检出中运行 `zsh scripts/package-release.sh`。默认使用 ad-hoc 签名，产物包含版本、架构和 `-adhoc.zip` 后缀，并配有 SHA-256 文件。候选标签形如 `v0.16.1-rc.2`，GitHub Release 标记为预发布。记录实际验收系统版本，在下载页注明未公证及首次打开可能出现的 Gatekeeper 提示。
+在版本标签对应的干净检出中运行 `zsh scripts/package-release.sh`。默认使用 ad-hoc 签名，产物包含版本、架构和 `-adhoc.zip` 后缀，并配有 SHA-256 文件。候选标签形如 `v0.16.1-rc.3`，GitHub Release 标记为预发布。记录实际验收系统版本，在下载页注明未公证及首次打开可能出现的 Gatekeeper 提示。
 
 ### 可选的 Developer ID 分发
 

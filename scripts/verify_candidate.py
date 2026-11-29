@@ -132,8 +132,15 @@ with tempfile.TemporaryDirectory(prefix="Downloaded candidate ", dir=ROOT / "wor
         run("ditto", restored, installed)
         launch()
         assert json.loads(cli("--list-projects")) == original
-        row = next(item for item in json.loads(cli("--menu-json")) if item.get("value") == str(project))
-        entry = next(item for item in row["items"] if item.get("action") == "openURL:")
+        def ready_entry():
+            rows = json.loads(cli("--menu-json"))
+            row = next((item for item in rows if item.get("value") == str(project)), None)
+            items = row["items"] if row else []
+            entry = next((item for item in items if item.get("action") == "openURL:"), None)
+            return (row, entry) if entry else None
+
+        # Launch Services readiness precedes discovery of the website's HTTP entry.
+        row, entry = wait(ready_entry, "The upgraded manager did not rediscover the website")
         assert urllib.request.urlopen(entry["value"], timeout=3).read() == b"<title>DevBar RC acceptance</title>"
         assert any(item.get("action") == "stopProject:" for item in row["items"])
         cli("--stop-project", ident)
