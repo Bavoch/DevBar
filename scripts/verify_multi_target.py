@@ -45,14 +45,15 @@ with tempfile.TemporaryDirectory(prefix='DevBar targets ', dir=root / 'work') as
                      for file in (base/'state').glob(ident+'.target-*.run.json')}
         assert restarted.keys() == previous.keys() and all(restarted[key] != previous[key] for key in previous), 'Project restart lost or reused a running target'
         assert cli('--start-project', ident, '--target', 'dev', check=False).returncode != 0
-        assert cli('--stop-project', ident, check=False).returncode != 0
         cli('--stop-project', ident, '--target', 'dev'); until(lambda: not ready(ports[0]))
         assert ready(ports[1]), 'stopping first target stopped the second'
         cli('--start-project', ident, '--target', 'dev'); until(lambda: ready(ports[0]))
         cli('--stop-project', ident, '--target', 'dev:backend'); until(lambda: not ready(ports[1]))
         assert ready(ports[0]), 'stopping second target stopped the first'
-        cli('--stop-project', ident, '--target', 'dev'); until(lambda: not ready(ports[0]))
-        print('PASS: simultaneous targets, duplicate protection, ambiguous stop, independent stop and restart')
+        cli('--start-project', ident, '--target', 'dev:backend'); until(lambda: ready(ports[1]))
+        cli('--stop-project', ident)
+        assert not any(ready(port) for port in ports)
+        print('PASS: simultaneous targets, duplicate protection, whole-project stop, independent stop and restart')
     finally:
         for target in ('dev', 'dev:backend'):
             cli('--stop-project', ident, '--target', target, check=False)

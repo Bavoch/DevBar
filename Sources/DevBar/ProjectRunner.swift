@@ -51,7 +51,7 @@ enum ProcessTable {
 }
 
 enum ProjectRunner {
-    private static func retainedChild(path: String, run: RunRecord, table: [Int: LiveProcess]) -> LiveProcess? {
+    static func retainedChild(path: String, run: RunRecord, table: [Int: LiveProcess]) -> LiveProcess? {
         guard let state = DevelopmentRuntime.recordedState(path, target: run.targetID), state.runToken == run.token,
               state.supervisor.parent == run.pid, state.supervisor.group == run.pid,
               let child = state.child, let live = table[child.pid], live.signature == child.signature,
@@ -173,7 +173,7 @@ enum ProjectRunner {
         for run in owned {
             var variant = base
             if let id = run.targetID, id != targetID(base) {
-                guard let target = targets.first(where: { $0.id == id }) else { throw failure("某个运行方式已改变，请先在更多菜单中重新选择") }
+                guard let target = targets.first(where: { $0.id == id }) else { throw failure("运行入口已改变，请检查项目设置") }
                 variant.targetID = target.id; variant.command = target.command
             }
             variants.append(try preparedRestart(variant, store: store))
@@ -208,23 +208,28 @@ enum ProjectRunner {
     static func prepared(_ project: SavedProject, store: ProjectStore) throws -> SavedProject {
         var project = project
         if project.command.isEmpty {
-            let targets = ProjectProfiles.profile(project.path).targets.filter { $0.kind != .tool && $0.environmentIssue == nil }
-            guard !targets.isEmpty else { throw failure("未找到运行方式，请在项目设置中填写启动命令") }
-            guard targets.count == 1, let target = targets.first else { throw failure("项目有多个运行方式，请在更多菜单中选择") }
+            let profile = ProjectProfiles.profile(project.path)
+            let targets = profile.automaticTargets
+            guard let target = targets.first else { throw failure(profile.setupReason ?? "未找到运行方式，请在项目设置中填写启动命令") }
             project.command = target.command
             project.targetID = target.id
             try store.save(project, existingOnly: true)
         }
         let profile = ProjectProfiles.profile(project.path)
         if let id = project.targetID, !profile.targets.contains(where: { $0.id == id }) {
-            throw failure("运行方式已改变，请在更多菜单中重新选择")
+            throw failure("运行入口已改变，请检查项目设置")
         }
         if let words = ProjectProfiles.shellWords(project.command), words.count >= 3,
            ["npm", "pnpm", "bun"].contains(words[0]), words[1] == "run",
            let scripts = ProjectProfiles.json(URL(fileURLWithPath: project.path).appendingPathComponent("package.json"))?["scripts"] as? [String: String], scripts[words[2]] == nil {
-            throw failure("运行方式已改变，请在更多菜单中重新选择")
+            throw failure("运行入口已改变，请检查项目设置")
         }
         let selected = ProjectProfiles.selected(project).flatMap { project.command == $0.command ? $0 : nil }
+        if project.customDevelopmentCommand == true,
+           DevelopmentRuntime.usesSimulator(project.command, root: URL(fileURLWithPath: project.path)) {
+            throw failure("项目开发命令指定了模拟器，请改为连接真机的命令。")
+        }
+        if let issue = selected?.environmentIssue { throw failure(issue) }
         try DevelopmentRuntime.validate(selected.map { ProjectProfiles.localCommand($0, owner: project.path) } ?? project.command,
             root: URL(fileURLWithPath: selected?.directory ?? project.path))
         if let selected, let issue = TargetRuntime.environmentIssue(selected) { throw failure(issue) }
@@ -271,7 +276,12 @@ enum ProjectRunner {
             let table = try ProcessTable.read()
             guard store.targetRun(project.id, targetID).map({ active($0, path: project.path, table: table) }) != true else { throw failure("此运行目标已经运行") }
             guard store.run(project.id).map({ active($0, path: project.path, table: table) }) != true else { throw failure("旧版运行会话尚未停止，请先停止它再启动其他目标") }
-            let hasManaged = store.runs(project.id).contains { active($0, path: project.path, table: table) }
+            let activeRuns = store.runs(project.id).filter { active($0, path: project.path, table: table) }
+            let hasManaged = !activeRuns.isEmpty
+            let projectEntries = [ProjectProfile.workspaceID, "dev:all", "project:dev-all"]
+            if hasManaged, projectEntries.contains(targetID) || activeRuns.contains(where: { projectEntries.contains($0.targetID ?? "") }) {
+                throw failure("项目已有开发会话，请先停止再运行")
+            }
             if external && !hasManaged {
                 throw failure("项目已经运行，未重复启动")
             }
@@ -284,6 +294,7 @@ enum ProjectRunner {
             }
             let token = UUID().uuidString
             let environment = ["DEVBAR_PROJECT_PATH": project.path, "DEVBAR_TARGET_ID": targetID, "DEVBAR_RUN_TOKEN": token,
+                "DEVBAR_PHYSICAL_DEVICE": selected?.physicalDevice == true ? "1" : "0",
                 "DEVBAR_TARGET_KIND": selected?.kind.rawValue ?? "", "DEVBAR_TARGET_DIRECTORY": selected?.directory ?? project.path]
             // Ordinary Start uses an isolated background job, with logs and
             // process ownership retained without opening or activating Terminal.
@@ -334,6 +345,60 @@ enum ProjectRunner {
         return result
     }
 
+    static func stopProject(path: String, store: ProjectStore, observed: Project? = nil) throws -> StopOutcome {
+        let saved = try store.load()
+        let owners = ProjectIdentity.owners(saved: saved)
+        let members = saved.filter { owners[$0.path] == path }
+        let memberTable = members.isEmpty ? [:] : try ProcessTable.read()
+        var memberResidual = Set<Int>()
+        var memberForced = false
+        // Historical child records keep their own receipts and locks even when
+        // their application is presented as one project.
+        for member in members where store.runs(member.id).contains(where: { active($0, path: member.path, table: memberTable) }) {
+            switch try stopProject(path: member.path, store: store) {
+            case .stopped: break
+            case .stillRunning: return .stillRunning
+            case .forceStopped(let residual): memberForced = true; memberResidual.formUnion(residual)
+            }
+        }
+        let outcome: StopOutcome = try store.lockedProject(path) {
+            let config = try store.load().first { $0.path == path }
+            let table = try ProcessTable.read()
+            let activeRuns = config.map { store.runs($0.id).filter { active($0, path: path, table: table) } } ?? []
+            // A healthy managed session owns only its verified command tree.
+            // Product components may also have separately launched sessions;
+            // their combined snapshot still verifies each individual identity.
+            let needsObserved = activeRuns.allSatisfy { run in
+                let state = DevelopmentRuntime.recordedState(path, target: run.targetID)
+                return state?.runToken == run.token && state?.phase == .failed
+                    && retainedChild(path: path, run: run, table: table) == nil
+            }
+            let snapshot = needsObserved || !members.isEmpty
+                ? try observed ?? Discovery.scan(knownPaths: saved.map(\.path), light: true,
+                    onlyPaths: owners[path] == nil ? nil : [path]).first { $0.path == path }
+                : nil
+            var forced = false, waiting = false
+            var residual = Set<Int>()
+            for run in activeRuns {
+                switch try stopManaged(run, path: path, table: table, grace: gracefulGrace) {
+                case .stopped: break
+                case .stillRunning: waiting = true
+                case .forceStopped(let remaining): forced = true; residual.formUnion(remaining)
+                }
+            }
+            if waiting { return .stillRunning }
+            if let snapshot {
+                guard !snapshot.controlProcesses.isEmpty || !activeRuns.isEmpty else { throw failure("暂时无法确认运行进程，请刷新后重试") }
+                if case .stillRunning = try stopObserved(snapshot) { return .stillRunning }
+            }
+            return forced ? .forceStopped(residual: residual.sorted()) : .stopped
+        }
+        try? store.recordActivity(path: path)
+        if case .stopped = outcome, memberForced { return .forceStopped(residual: memberResidual.sorted()) }
+        if case .forceStopped(let residual) = outcome { return .forceStopped(residual: memberResidual.union(residual).sorted()) }
+        return outcome
+    }
+
     private static func stopLocked(path: String, store: ProjectStore, targetID: String?, grace: TimeInterval, observed: Project?) throws -> (outcome: StopOutcome, discovered: Project?) {
         let saved = try store.load()
         let table = try ProcessTable.read()
@@ -344,21 +409,35 @@ enum ProjectRunner {
             throw failure("项目有多个运行目标，请选择要停止的目标")
         }
         let managed = config.flatMap { config in targetID.flatMap { store.targetRun(config.id, $0) } ?? (targetID == nil ? activeRecords.first : nil) }
-        defer {
-            if let managed {
-                let root = LiveProcess(pid: managed.pid, parent: 1, group: managed.pid, uid: Int(getuid()),
-                    signature: managed.signature, executable: table[managed.pid]?.executable ?? "", launchID: managed.launchID)
-                LaunchIsolation.cleanup(root)
+        guard let managed, active(managed, path: path, table: table) else {
+            if let observed, activeRecords.isEmpty {
+                guard !observed.controlProcesses.isEmpty else { throw failure("暂时无法确认运行进程，请刷新后重试") }
+                return (try stopObserved(observed, grace: grace), observed)
             }
+            return (.stopped, nil)
+        }
+        return (try stopManaged(managed, path: path, table: table, grace: grace), nil)
+    }
+
+    private static func stopManaged(_ run: RunRecord, path: String, table: [Int: LiveProcess], grace: TimeInterval) throws -> StopOutcome {
+        defer {
+            LaunchIsolation.cleanup(LiveProcess(pid: run.pid, parent: 1, group: run.pid, uid: Int(getuid()),
+                signature: run.signature, executable: table[run.pid]?.executable ?? "", launchID: run.launchID))
         }
         var targets: [Int: LiveProcess] = [:]
         var ownedGroup: Int?
-        let managedActive = ProcessTable.active(managed, table: table)
-        let retained = managed.flatMap { retainedChild(path: path, run: $0, table: table) }
+        let managedActive = ProcessTable.active(run, table: table)
+        let retained = retainedChild(path: path, run: run, table: table)
         defer { if let retained { LaunchIsolation.cleanup(retained) } }
-        let native = managed.flatMap { TargetRuntime.session(path, table: table, targetOnly: true, target: $0.targetID) }.flatMap { $0.canStop == false ? nil : $0 }
-        let discovered: Project? = nil
-        if managedActive, let run = managed, let root = table[run.pid], root.group == root.pid {
+        var native = TargetRuntime.session(path, table: table, targetOnly: true, target: run.targetID).flatMap { $0.canStop == false ? nil : $0 }
+        // simctl may have launched the app just before the readiness record was saved.
+        if native == nil, let id = run.targetID, id.split(separator: ":").last == "ios",
+           let state = DevelopmentRuntime.recordedState(path, target: id), state.runToken == run.token,
+           let previous = state.previousSimulatorProcesses,
+           let target = ProjectProfiles.profile(path).targets.first(where: { $0.id == id && $0.kind == .ios }) {
+            native = SimulatorDiscovery.uniqueSession(directory: target.directory, saved: try ProjectStore().load(), table: table, previous: previous)
+        }
+        if managedActive, let root = table[run.pid], root.group == root.pid {
             ownedGroup = root.pid
             targets = table.filter { $0.value.group == root.group }
             targets[root.pid] = root
@@ -375,14 +454,7 @@ enum ProjectRunner {
             targets.merge(table.filter { $0.value.group == child.group && $0.value.uid == Int(getuid()) }) { existing, _ in existing }
         }
         if let native, let live = table[native.pid] { targets[native.pid] = live }
-        if targets.isEmpty {
-            if targetID != nil, !activeRecords.isEmpty { return (.stopped, nil) }
-            if let observed {
-                guard !observed.controlProcesses.isEmpty else { throw failure("暂时无法确认运行进程，请刷新后重试") }
-                return (try stopObserved(observed, grace: grace), observed)
-            }
-            return (.stopped, nil)
-        }
+        if targets.isEmpty { return .stopped }
         // A project can create children in new groups; follow ownership without
         // ever adopting its parent terminal or IDE's process group.
         for _ in 0..<32 {
@@ -424,17 +496,17 @@ enum ProjectRunner {
             return targets.values.filter { live[$0.pid]?.signature == $0.signature && live[$0.pid]?.uid == $0.uid && live[$0.pid]?.executable == $0.executable }.map(\.pid)
         }
 
-        guard try quitApplications(Array(targets.values), grace: grace) else { return (.stillRunning, discovered) }
+        guard try quitApplications(Array(targets.values), grace: grace) else { return .stillRunning }
         try send(SIGTERM)
         // Exit as soon as everything is gone instead of always waiting the full
         // grace window; this makes a well-behaved stop feel instant.
         let termDeadline = Date().addingTimeInterval(grace)
         while Date() < termDeadline {
-            if try survivors().isEmpty { return (.stopped, discovered) }
+            if try survivors().isEmpty { return .stopped }
             Thread.sleep(forTimeInterval: 0.1)
         }
         let residual = try survivors()
-        if residual.isEmpty { return (.stopped, discovered) }
+        if residual.isEmpty { return .stopped }
         // The project DevBar launched owns this process group; a stale click on
         // "stop" should actually close it, so escalate to SIGKILL. Externally
         // started projects are never force-killed (their group may belong to a
@@ -444,13 +516,13 @@ enum ProjectRunner {
             let killDeadline = Date().addingTimeInterval(1.5)
             while Date() < killDeadline {
                 let left = try survivors()
-                if left.isEmpty { return (.forceStopped(residual: []), discovered) }
+                if left.isEmpty { return .forceStopped(residual: []) }
                 Thread.sleep(forTimeInterval: 0.05)
             }
             let remaining = try survivors()
-            if remaining.isEmpty { return (.forceStopped(residual: []), discovered) }
-            return (.forceStopped(residual: remaining), discovered)
+            if remaining.isEmpty { return .forceStopped(residual: []) }
+            return .forceStopped(residual: remaining)
         }
-        return (.stillRunning, discovered)
+        return .stillRunning
     }
 }

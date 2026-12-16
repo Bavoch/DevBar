@@ -7,6 +7,7 @@ struct SavedProject: Codable, Equatable {
     var path: String
     var command: String
     var targetID: String? = nil
+    var customDevelopmentCommand: Bool? = nil
 
     init(id: String = UUID().uuidString, name: String, path: String, command: String) {
         self.id = id
@@ -273,7 +274,7 @@ struct ProjectStore {
     }
 
     static func suggestion(_ path: String) -> String {
-        ProjectProfiles.profile(path).targets.first(where: { $0.kind != .tool && $0.environmentIssue == nil })?.command ?? ""
+        ProjectProfiles.profile(path).automaticTargets.first?.command ?? ""
     }
 }
 

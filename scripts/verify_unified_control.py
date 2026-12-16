@@ -120,20 +120,19 @@ with tempfile.TemporaryDirectory(prefix='Unified control ', dir=ROOT / 'work') a
         invalid = subprocess.run([BINARY, '--restart-project', identifier], env=env, text=True, capture_output=True, timeout=30)
         assert invalid.returncode != 0 and ready(main_port), 'Invalid restart stopped the working instance'
         (project / 'package.json').write_text(json.dumps({'scripts': {
-            'dev': shlex.quote(sys.executable) + ' server.py', 'dev:backend': shlex.quote(sys.executable) + ' server.py'}}))
+            'dev:all': 'vite preview'}}))
         records = json.loads((state / 'projects.json').read_text())
         for entry in records:
             if entry['id'] == identifier:
                 entry['command'] = ''; entry.pop('targetID', None)
         (state / 'projects.json').write_text(json.dumps(records))
         ambiguous = subprocess.run([BINARY, '--restart-project', identifier], env=env, text=True, capture_output=True, timeout=30)
-        assert ambiguous.returncode != 0 and '多个运行方式' in ambiguous.stderr and ready(main_port)
+        assert ambiguous.returncode != 0 and 'dev:all' in ambiguous.stderr and ready(main_port)
         row = next(item for item in json.loads(cli('--menu-json').stdout) if item.get('value') == str(project))
         more = next(item['items'] for item in row['items'] if item['title'] == '更多')
-        choices = next(item['items'] for item in more if item['title'] == '运行方式')
-        assert all(item.get('action') == 'selectTarget:' and '已停止' not in item['title'] for item in choices)
-        cli('--select-target', identifier, '--target', 'dev')
+        assert all(item['title'] != '运行方式' for item in more)
         (project / 'package.json').write_text(json.dumps({'scripts': {'dev': shlex.quote(sys.executable) + ' server.py'}}))
+        cli('--select-target', identifier, '--target', 'dev')
         cli('stop', str(project), '--target', 'dev', '--json')
         wait(lambda: not ready(main_port))
         assert restarted_terminal.poll() is None and ready(tool_port) and ready(other_port)

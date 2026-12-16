@@ -62,11 +62,11 @@ with tempfile.TemporaryDirectory(prefix="DevBar fixture ", dir=root / "work") as
         entry = next(row for row in menu if row['title'] == '打开网页')
         assert entry['action'] == 'openURL:' and entry['value'] == f'http://localhost:{port}'
         more = next(row['items'] for row in menu if row['title'] == '更多')
-        assert next(row for row in more if row['title'] == '复制地址')['action'] == 'copyURL:'
-        assert [row['title'] for row in menu if row.get('action') and row.get('action') != 'submenuAction:'] == ['打开网页', '停止项目进程']
+        assert {row['title'] for row in more if row.get('action')} == {'打开目录', '设置…'}
+        assert [row['title'] for row in menu if row.get('action') and row.get('action') != 'submenuAction:'] == ['打开网页', '停止']
         assert not any('辅助服务' in row['title'] or '进程详情' in row['title'] for row in menu)
         assert not any('更新于' in row['title'] for row in menus)
-        print('PASS: compact native menu exposes open/stop; copy and management remain available in More')
+        print('PASS: compact native menu exposes open/stop; More exposes directory and settings')
     finally:
         for child in children:
             child.terminate()

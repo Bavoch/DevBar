@@ -27,7 +27,7 @@ enum LaunchIsolation {
     }
 
     static func spawn(executable: String, arguments: [String], directory cwd: String,
-                      log: URL, errorLog: URL?, environment: [String: String]) throws -> LiveProcess {
+                      log: URL, errorLog: URL?, environment: [String: String], abandonProcessGroup: Bool = true) throws -> LiveProcess {
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         prune()
@@ -65,7 +65,7 @@ enum LaunchIsolation {
             "Label": label(id), "ProgramArguments": ["/bin/zsh", "-c", script, "DevBar task", task.path, executable] + arguments,
             "WorkingDirectory": cwd, "EnvironmentVariables": inherited,
             "StandardOutPath": log.path, "StandardErrorPath": (errorLog ?? log).path,
-            "RunAtLoad": true, "KeepAlive": false, "ProcessType": "Interactive", "AbandonProcessGroup": true,
+            "RunAtLoad": true, "KeepAlive": false, "ProcessType": "Interactive", "AbandonProcessGroup": abandonProcessGroup,
             "Umask": 0o077
         ]
         let file = task.appendingPathComponent("job.plist")

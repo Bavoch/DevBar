@@ -85,10 +85,9 @@ with tempfile.TemporaryDirectory(prefix='Project flows ', dir=ROOT/'work') as fo
         cli('--select-target', identifier, '--target', 'file:main.py')
         (project/'main.py').rename(project/'run.py')
         rejected = cli('--start-project', identifier, check=False)
-        assert rejected.returncode != 0 and '重新选择' in rejected.stderr
+        assert rejected.returncode != 0 and '检查项目设置' in rejected.stderr
         more = next(p['items'] for p in row(project)['items'] if p['title'] == '更多')
-        choices = next(p['items'] for p in more if p['title'] == '运行方式')
-        assert len(choices) == 1, choices
+        assert all(p['title'] != '运行方式' for p in more)
         cli('--select-target', identifier, '--target', 'file:run.py')
         print('PASS: a removed running method can be replaced even when only one new method remains', flush=True)
 

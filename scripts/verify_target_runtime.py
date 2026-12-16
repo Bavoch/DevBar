@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory(prefix='Target runtime ',dir=root/'work') as fo
   return result
  def find():
   return next((p for p in json.loads(cli('--scan-json').stdout) if p['path']==str(project)),None)
- ident=None;bundle=None;device=None
+ ident=None;bundle=None;device=None;owned_device=None
  try:
   if args.kind=='extension':
    (project/'manifest.json').write_text(json.dumps({'manifest_version':3,'name':'DevBar runtime fixture','version':'1.0','background':{'service_worker':'worker.js'},'action':{'default_popup':'popup.html'}}))
@@ -20,6 +20,21 @@ with tempfile.TemporaryDirectory(prefix='Target runtime ',dir=root/'work') as fo
   else:
    bundle='local.devbar.fixture.'+str(os.getpid())
    (project/'project.yml').write_text(json.dumps({'name':'RuntimeFixture','targets':{'RuntimeFixture':{'type':'application','platform':'iOS','deploymentTarget':'17.0','sources':['Sources'],'settings':{'base':{'PRODUCT_BUNDLE_IDENTIFIER':bundle,'GENERATE_INFOPLIST_FILE':True,'SWIFT_VERSION':'5.0','CODE_SIGNING_ALLOWED':'NO','INFOPLIST_KEY_UILaunchScreen_Generation':True,'TARGETED_DEVICE_FAMILY':'1,2'}}}}}))
+   runtimes=json.loads(subprocess.check_output(['xcrun','simctl','list','runtimes','-j']))['runtimes']
+   runtime=next(r for r in reversed(runtimes) if r['isAvailable'] and '.iOS-' in r['identifier'])
+   model=next(d['identifier'] for d in runtime['supportedDeviceTypes'] if d['name'].startswith('iPhone'))
+   owned_device=subprocess.check_output(['xcrun','simctl','create','DevBar lifecycle fixture',model,runtime['identifier']],text=True).strip()
+   subprocess.run(['xcrun','simctl','bootstatus',owned_device,'-b'],check=True,timeout=240,stdout=subprocess.DEVNULL)
+   (project/'node_modules').mkdir()
+   (project/'package.json').write_text(json.dumps({'scripts':{'start':'node metro.js','ios':'zsh simulator.zsh'},'devDependencies':{'expo':'1'}}))
+   (project/'app.json').write_text(json.dumps({'expo':{'ios':{'bundleIdentifier':bundle}}}))
+   (project/'simulator.zsh').write_text(f"""set -eu
+xcodegen generate
+xcodebuild -quiet -project RuntimeFixture.xcodeproj -scheme RuntimeFixture -configuration Debug -destination 'id={owned_device}' -derivedDataPath derived build
+xcrun simctl install {owned_device} derived/Build/Products/Debug-iphonesimulator/RuntimeFixture.app
+xcrun simctl launch {owned_device} {bundle}
+exec sleep 240
+""")
    (project/'Sources').mkdir()
    (project/'Sources/App.swift').write_text('''import UIKit
 @main final class App: UIResponder, UIApplicationDelegate {
@@ -33,6 +48,9 @@ with tempfile.TemporaryDirectory(prefix='Target runtime ',dir=root/'work') as fo
 }
 ''')
   ident=cli('--add-project',str(project)).stdout.strip()
+  if args.kind=='ios':
+   saved=next(row for row in json.loads(cli('--list-projects').stdout) if row['id']==ident)
+   assert saved['command']=='npm run ios',saved
   cli('--start-project',ident)
   deadline=time.monotonic()+240
   session=None
@@ -67,19 +85,12 @@ with tempfile.TemporaryDirectory(prefix='Target runtime ',dir=root/'work') as fo
      except Exception:pass
     time.sleep(.25)
    assert any(t.get('type')=='service_worker' and t.get('url','').endswith('/worker.js') for t in targets),targets
+   assert any(t.get('type')=='page' and t.get('url','').endswith('/popup.html') and t.get('title')=='DevBar fixture' for t in targets),targets
    assert not running['entryPoints'], 'Browser debugger must not become a project webpage'
    print('PASS: real MV3 service worker loaded in isolated headless Chromium, exact session tracked, dedicated Open action, debugger excluded')
    (project/'popup.html').write_text('<!doctype html><h1>Extension source v2</h1>')
-   previous=session['pid'];deadline=time.monotonic()+35
-   while time.monotonic()<deadline:
-    try:
-     candidate=json.loads(next((state/'targets').glob('*.json')).read_text())
-     if candidate['pid']!=previous:
-      session=candidate;break
-    except (FileNotFoundError,StopIteration,json.JSONDecodeError):pass
-    time.sleep(.25)
-   assert session['pid']!=previous, 'Extension source edit did not reload browser session: '+ '\n'.join(p.read_text(errors='replace')[-4000:] for p in state.glob('*.log'))
-   print('PASS: extension source edit automatically replaces the isolated development browser session')
+   # A source edit must not kill a live development browser. Restart below reloads its manifest.
+   assert json.loads(next((state/'targets').glob('*.json')).read_text())['pid']==session['pid']
   else:
    installed=subprocess.check_output(['xcrun','simctl','listapps',device],text=True)
    assert bundle in installed
@@ -112,6 +123,6 @@ with tempfile.TemporaryDirectory(prefix='Target runtime ',dir=root/'work') as fo
    (root/('work/runtime-'+args.kind+'-failure.log')).write_text('\n'.join(str(p)+'\n'+p.read_text(errors='replace') for p in state.rglob('*.log')))
   if ident:
    cli('--stop-project',ident,check=False)
-  if bundle and device:
-   subprocess.run(['xcrun','simctl','terminate',device,bundle],capture_output=True)
-   subprocess.run(['xcrun','simctl','uninstall',device,bundle],capture_output=True)
+  if owned_device:
+   subprocess.run(['xcrun','simctl','shutdown',owned_device],capture_output=True)
+   subprocess.run(['xcrun','simctl','delete',owned_device],check=True)

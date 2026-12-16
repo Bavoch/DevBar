@@ -40,22 +40,28 @@ final class ProjectPanelWindow: NSPanel {
     }
 
     private func makeBackdrop(for content: NSView) -> NSView {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: content.bounds)
-            glass.cornerRadius = Self.cornerRadius
-            glass.style = .regular
-            glass.contentView = content
-            return glass
-        }
-        #endif
         let material = NSVisualEffectView(frame: content.bounds)
         material.material = .popover
         material.blendingMode = .behindWindow
         material.state = .active
-        content.frame = material.bounds
-        content.autoresizingMask = [.width, .height]
+        // A glass backdrop flattens the glass of descendant controls.
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let container = NSGlassEffectContainerView(frame: material.bounds)
+            container.autoresizingMask = [.width, .height]
+            container.contentView = content
+            material.addSubview(container)
+            return material
+        }
+        #endif
         material.addSubview(content)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: material.leadingAnchor),
+            content.trailingAnchor.constraint(equalTo: material.trailingAnchor),
+            content.topAnchor.constraint(equalTo: material.topAnchor),
+            content.bottomAnchor.constraint(equalTo: material.bottomAnchor)
+        ])
         return material
     }
     func show(below view: NSView) {

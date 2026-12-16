@@ -75,6 +75,10 @@ enum TargetRuntime {
         }
         return nil
     }
+    static func validUnpackedSource(_ root: URL) -> Bool {
+        validExtension(root) && ProjectProfiles.json(root.appendingPathComponent("manifest.json"))?["manifest_version"] as? Int == 3
+    }
+
     static func validExtension(_ root: URL) -> Bool {
         guard let json = ProjectProfiles.json(root.appendingPathComponent("manifest.json")), let version = json["manifest_version"] as? Int, [2,3].contains(version) else { return false }
         var references: [String] = Array((json["icons"] as? [String: String] ?? [:]).values)
@@ -174,12 +178,13 @@ enum TargetRuntime {
     }
     static func environmentIssue(_ target: LaunchTarget) -> String? {
         if let platform = target.requiredPlatform, platform != "macOS" { return "此目标要求 \(platform) 运行环境；macOS 上的占位程序不代表真实应用。" }
-        if target.kind == .browserExtension, browser() == nil { return "需要 Chromium 或 Chrome for Testing；普通 Chrome 不支持命令行加载插件。" }
+        let unpacked = target.kind == .browserExtension && target.command.contains(" --run-target ")
+        if unpacked, browser() == nil { return "需要 Chromium 或 Chrome for Testing；普通 Chrome 不支持命令行加载插件。" }
         if target.kind == .ios, developerDirectory == nil { return "需要安装并选择完整 Xcode；当前开发工具不可用。" }
         if target.container?.hasSuffix("xcodeproj") == true || target.container?.hasSuffix("xcworkspace") == true {
             if developerDirectory == nil { return "需要安装并选择完整 Xcode；当前开发工具不可用。" }
         }
-        if target.kind == .browserExtension {
+        if unpacked {
             let root = URL(fileURLWithPath: target.directory)
             if let directory = extensionDirectory(root) {
                 if (ProjectProfiles.json(directory.appendingPathComponent("manifest.json"))?["manifest_version"] as? Int) != 3 { return "当前测试浏览器需要 Manifest V3。" }
@@ -215,7 +220,7 @@ enum TargetRuntime {
         if let package = ProjectProfiles.json(root.appendingPathComponent("package.json")),
            !((package["dependencies"] as? [String: Any] ?? [:]).isEmpty && (package["devDependencies"] as? [String: Any] ?? [:]).isEmpty),
            !hasDependencies(root),
-           target.kind != .browserExtension {
+           !unpacked {
             return "缺少项目依赖，请先安装后再运行。"
         }
         if target.command.hasPrefix("flutter "), executable("flutter") == nil { return "需要 Flutter SDK 和对应设备运行时。" }
@@ -344,9 +349,13 @@ enum TargetRuntime {
         if target.kind == .browserExtension {
             guard let browser = browser() else { throw failure("没有可加载插件的测试浏览器") }
             var extensionRoot = extensionDirectory(root)
-            let developmentBuild = ProcessInfo.processInfo.environment["DEVBAR_DEVELOPMENT"] == "1"
-                && (ProjectProfiles.json(root.appendingPathComponent("package.json"))?["scripts"] as? [String: String])?["build"] != nil
-            if extensionRoot == nil || developmentBuild {
+            let sourceSession = ProcessInfo.processInfo.environment["DEVBAR_RUN_TOKEN"] != nil
+                && ProcessInfo.processInfo.environment["DEVBAR_DEVELOPMENT"] == "1"
+            if sourceSession {
+                guard validUnpackedSource(root) else { throw failure("请配置插件的开发命令，或选择完整的 Manifest V3 源码目录") }
+                extensionRoot = root
+            } else if extensionRoot == nil || ProcessInfo.processInfo.environment["DEVBAR_DEVELOPMENT"] == "1"
+                && (ProjectProfiles.json(root.appendingPathComponent("package.json"))?["scripts"] as? [String: String])?["build"] != nil {
                 guard let package = ProjectProfiles.json(root.appendingPathComponent("package.json")), (package["scripts"] as? [String: String])?["build"] != nil,
                       let manager = ProjectProfiles.manager(root, package: package) else { throw failure("插件缺少可加载产物，也没有 build 脚本") }
                 try run("/bin/zsh", ["-lc", ProjectProfiles.script("build", manager: manager)], cwd: root)
@@ -359,20 +368,38 @@ enum TargetRuntime {
             try? FileManager.default.removeItem(at: profile.appendingPathComponent("DevToolsActivePort"))
             var args = ["--user-data-dir=" + profile.path, "--load-extension=" + extensionRoot.path, "--disable-extensions-except=" + extensionRoot.path, "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"]
             if headless { args += ["--headless=new"] }
-            args += ["about:blank"]
-            let log = ProjectStore().directory.appendingPathComponent("browsers/" + key(owner) + ".log")
-            let command = ([browser.path] + args).map(ProjectProfiles.quote).joined(separator: " ")
-            let process = try CommandExecution.spawn(command: command, directory: root.path, log: log, environment: ["DEVBAR_PROJECT_PATH": owner])
-            var browserPID: Int?
-            let deadline = Date().addingTimeInterval(15)
-            while Date() < deadline, browserPID == nil, CommandExecution.alive(process) {
-                browserPID = try CommandExecution.descendants(process).first { $0.executable == browser.path }?.pid
-                if browserPID == nil { CommandExecution.pump() }
+            let manifest = ProjectProfiles.json(extensionRoot.appendingPathComponent("manifest.json")) ?? [:]
+            let popup = (manifest["action"] as? [String: Any])?["default_popup"] as? String
+            let preview = sourceSession ? popup.flatMap { path -> String? in
+                var url = URLComponents()
+                url.scheme = "chrome-extension"
+                url.host = BrowserEvidence.extensionIdentity(extensionRoot)
+                url.path = "/" + path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                return url.string
+            } : nil
+            args.append("about:blank")
+            // A second detached job would outlive Stop and lock this target's Chromium profile.
+            let process = Process()
+            process.executableURL = browser
+            process.arguments = args
+            process.currentDirectoryURL = extensionRoot
+            try process.run()
+            defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
+            let deadline = Date().addingTimeInterval(20)
+            var lastError: Error?
+            while process.isRunning {
+                do {
+                    _ = try BrowserEvidence.verifyExtension(extensionRoot, profile: profile, previewURL: preview)
+                    break
+                } catch {
+                    lastError = error
+                    if Date() >= deadline { throw error }
+                    CommandExecution.pump(0.2)
+                }
             }
-            guard let browserPID else { try? CommandExecution.stop(process, force: true); throw failure("未找到测试浏览器实例") }
-            try record(path: owner, target: target, pid: browserPID)
-            print("插件测试会话已启动；使用独立浏览器资料目录")
-            _ = LaunchIsolation.wait(process)
+            guard process.isRunning else { throw lastError ?? failure("插件测试浏览器已退出") }
+            try record(path: owner, target: target, pid: Int(process.processIdentifier))
+            process.waitUntilExit()
             return
         }
         if target.id == "bundle", let bundle = target.container {

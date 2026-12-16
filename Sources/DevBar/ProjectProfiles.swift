@@ -2,7 +2,24 @@ import Foundation
 import Darwin
 
 struct LaunchTarget: Codable, Equatable {
-    enum Kind: String, Codable { case web, desktop, service, browserExtension, ios, android, miniapp, script, staticWeb, tool }
+    enum Kind: String, Codable {
+        case web, desktop, service, browserExtension, ios, android, miniapp, script, staticWeb, tool
+
+        var projectTypeLabel: String {
+            switch self {
+            case .web: return "网页应用"
+            case .staticWeb: return "静态网站"
+            case .desktop: return "桌面应用"
+            case .ios: return "iOS 应用"
+            case .android: return "Android 应用"
+            case .browserExtension: return "浏览器扩展"
+            case .miniapp: return "小程序"
+            case .service: return "本地服务"
+            case .script: return "脚本"
+            case .tool: return "开发工具"
+            }
+        }
+    }
     let id: String
     let title: String
     let kind: Kind
@@ -16,12 +33,28 @@ struct LaunchTarget: Codable, Equatable {
     var members: [String]? = nil
     var previewPath: String? = nil
     var requiredPlatform: String? = nil
+    var usesSimulator: Bool? = nil
+    var physicalDevice: Bool? = nil
+    var manualOnly: Bool? = nil
+
 }
 
 struct ProjectProfile: Codable {
     let path: String
     var targets: [LaunchTarget]
     var notes: [String]
+    var primaryKinds: [LaunchTarget.Kind]? = nil
+
+    var developmentTargetID: String? = nil
+
+    var automaticTargets: [LaunchTarget] {
+        targets.filter { $0.id == developmentTargetID && $0.environmentIssue == nil }
+    }
+
+    var setupReason: String? {
+        targets.first { $0.id == developmentTargetID }?.environmentIssue.map(ProjectFeedback.message) ?? notes.first
+    }
+
 }
 
 enum ProjectProfiles {
@@ -129,7 +162,7 @@ enum ProjectProfiles {
                 LaunchTarget(id: "parent:" + target.id, title: target.title, kind: target.kind, directory: target.directory,
                     command: "cd '..' && " + target.command, container: target.container, scheme: target.scheme, note: target.note, environmentIssue: target.environmentIssue, script: target.script, members: target.members, previewPath: target.previewPath, requiredPlatform: target.requiredPlatform)
             }
-            return ProjectProfile(path: root.path, targets: targets, notes: ["Tauri 子目录使用父项目启动方式，同时管理前端。"])
+            return ProjectProfile(path: root.path, targets: targets, notes: ["Tauri 子目录使用父项目启动方式，同时管理前端。"], primaryKinds: [.desktop], developmentTargetID: targets.first(where: { $0.kind == .desktop })?.id)
         }
         func exists(_ name: String) -> Bool {
             let file = root.appendingPathComponent(name).resolvingSymlinksInPath()
@@ -163,6 +196,10 @@ enum ProjectProfiles {
             return (try? DevelopmentRuntime.validate(script(key, manager: manager), root: root)) != nil
         }
         if extensionProject {
+            let rawDev = scripts["dev"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if ["wxt", "plasmo dev"].contains(rawDev) || rawDev.hasPrefix("wxt -") || rawDev.hasPrefix("plasmo dev -") {
+                npm("dev", "浏览器插件", .browserExtension)
+            }
             add("extension", "浏览器插件", .browserExtension, runner(root.path, id: "extension"), note: "使用独立 Chromium 测试会话；预览网页不代表插件已加载。")
         }
         if desktop {
@@ -173,7 +210,9 @@ enum ProjectProfiles {
                 let text = DevelopmentRuntime.expanded(raw, root: root)
                 if tauri { return text.range(of: #"\btauri\s+dev\b"#, options: .regularExpression) != nil }
                 // A renderer-only Vite script cannot start the desktop product.
-                return !text.hasPrefix("vite") || text.contains("electron")
+                if text.contains("electron") { return true }
+                let rendererOnly = #"(?<![\w-])(?:vite(?:\s|$)|next\s+dev\b|nuxt\s+dev\b|astro\s+dev\b)"#
+                return text.range(of: rendererOnly, options: .regularExpression) == nil
             }
             if let chosen { npm(chosen, "桌面端", .desktop) }
             else if tauri, scripts["tauri"]?.trimmingCharacters(in: .whitespaces) == "tauri", let manager {
@@ -187,10 +226,11 @@ enum ProjectProfiles {
                developmentScript("dev") { npm("dev", "网页端", .web) }
         } else if expo {
             npm("start", "移动开发服务", .service)
+            npm("ios", "iOS 开发任务", .ios)
             if let expo = json(root.appendingPathComponent("app.json"))?["expo"] as? [String: Any],
                (expo["ios"] as? [String: Any])?["bundleIdentifier"] as? String != nil, scripts["ios"]?.contains("expo run:ios") == true {
                 add("expo:ios", "iOS 模拟器", .ios, runner(root.path, id: "expo:ios"), note: "编译原生 App 并启动 Metro，再核对模拟器进程。")
-            } else { npm("ios", "iOS 开发任务", .ios) }
+            }
             npm("android", "Android", .android)
             npm("web", "网页端", .web)
         } else if miniapp {
@@ -214,9 +254,15 @@ enum ProjectProfiles {
         for (key, title, kind) in [("dev:mobile", "移动开发服务", LaunchTarget.Kind.service), ("dev:web", "网页端", .web), ("dev:frontend", "前端网页", .web), ("dev:admin", "管理网页", .web), ("dev:backend", "后端服务", .service), ("dev:worker", "Worker 本地服务", .service), ("worker:dev:local", "Worker 本地服务", .service), ("dev:local", "本地网页", .web)] {
             if scripts[key] != nil { npm(key, title, kind) }
         }
-        for key in ["ios:dev:iphone", "ios:dev:devices", "dev:iphone"] where scripts[key] != nil {
-            npm(key, key.contains("devices") ? "真机开发" : "iPhone 真机", .ios)
-            if let index = targets.firstIndex(where: { $0.id == key }) { targets[index].note = "运行已有真机开发脚本；需要连接、签名和设备权限。本地任务运行不代表手机 App 已成功更新。" }
+        let deviceScripts = ["ios:dev:devices", "ios:dev:iphone", "ios:dev:ipad", "dev:iphone", "dev:ipad", "android:dev:devices", "android:dev:device"]
+        for key in deviceScripts where scripts[key] != nil {
+            npm(key, "真机开发", key.hasPrefix("android:") ? .android : .ios)
+            if let index = targets.firstIndex(where: { $0.id == key }) { targets[index].physicalDevice = true }
+        }
+        for index in targets.indices where [.ios, .android].contains(targets[index].kind) {
+            if let body = scripts[targets[index].id], body.range(of: #"(?:^|\s)--device(?:\s|=|$)"#, options: .regularExpression) != nil {
+                targets[index].physicalDevice = true
+            }
         }
         if exists("Package.swift"), targets.isEmpty {
             let text = Self.text(root.appendingPathComponent("Package.swift")) ?? ""
@@ -328,7 +374,7 @@ enum ProjectProfiles {
             }
         }
         if targets.isEmpty, package.isEmpty || scripts.isEmpty && dependencies.isEmpty {
-            let html = children.filter { $0.pathExtension.lowercased() == "html" && withinProject($0) && (try? fm.attributesOfItem(atPath: $0.resolvingSymlinksInPath().path)[.type]) as? FileAttributeType == .typeRegular }.sorted { $0.lastPathComponent == "index.html" ? true : $1.lastPathComponent == "index.html" ? false : $0.path < $1.path }
+            let html = children.filter { ["html", "htm"].contains($0.pathExtension.lowercased()) && withinProject($0) && (try? fm.attributesOfItem(atPath: $0.resolvingSymlinksInPath().path)[.type]) as? FileAttributeType == .typeRegular }.sorted { $0.lastPathComponent == "index.html" ? true : $1.lastPathComponent == "index.html" ? false : $0.path < $1.path }
             for file in html.prefix(20) {
                 if let driver = try? AutomaticSync.resource("live-static.py") {
                     add("static:" + file.lastPathComponent, file.lastPathComponent == "index.html" ? "静态网页" : file.lastPathComponent, .staticWeb,
@@ -373,15 +419,20 @@ enum ProjectProfiles {
                 let child = URL(fileURLWithPath: directory).resolvingSymlinksInPath()
                 guard child.path.hasPrefix(root.path + "/"), (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { continue }
                     let sub = profile(child.path, nested: false)
-                    for target in sub.targets {
+                    for target in sub.targets where target.id != ProjectProfile.workspaceID {
                         let relative = String(child.path.dropFirst(root.path.count + 1))
                         let command = "cd " + quote(relative) + " && " + target.command
                         let id = relative + ":" + target.id
                         guard !targets.contains(where: { $0.id == id }) else { continue }
-                        targets.append(LaunchTarget(id: id, title: relative + " · " + target.title, kind: target.kind, directory: child.path, command: command, container: target.container, scheme: target.scheme, note: target.note, script: target.script, members: target.members?.map { relative + ":" + $0 }, previewPath: target.previewPath, requiredPlatform: target.requiredPlatform))
+                        targets.append(LaunchTarget(id: id, title: relative + " · " + target.title, kind: target.kind, directory: child.path, command: command, container: target.container, scheme: target.scheme, note: target.note, script: target.script, members: target.members?.map { relative + ":" + $0 }, previewPath: target.previewPath, requiredPlatform: target.requiredPlatform, usesSimulator: target.usesSimulator, physicalDevice: target.physicalDevice, manualOnly: target.manualOnly == true || sub.primaryKinds?.contains(target.kind) == false))
                     }
             }
             if discovered.count > 200 { notes.append("子项目数量超过 200；请单独添加未列出的子项目。") }
+        }
+        let productKind = targets.first(where: { $0.directory == root.path && $0.kind != .tool })?.kind ?? .service
+        if scripts["dev:all"] != nil { npm("dev:all", "项目开发", productKind) }
+        else if exists("scripts/dev-all.sh"), withinProject(root.appendingPathComponent("scripts/dev-all.sh")) {
+            add("project:dev-all", "项目开发", productKind, "sh scripts/dev-all.sh")
         }
         for id in targets.map(\.id) where scripts[id]?.hasPrefix("concurrently ") == true {
             guard let words = shellWords(scripts[id]!) else { continue }
@@ -429,6 +480,13 @@ enum ProjectProfiles {
                 var seen = Set<String>(); targets[index].members = members.filter { seen.insert($0).inserted }
             }
         }
+        for index in targets.indices where targets[index].kind == .staticWeb {
+            if let file = targets[index].container {
+                let segment = URL(fileURLWithPath: file).lastPathComponent
+                let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%?#"))
+                targets[index].previewPath = segment.addingPercentEncoding(withAllowedCharacters: allowed).map { "/" + $0 }
+            }
+        }
         for index in targets.indices where targets[index].kind == .web {
             let raw = targets[index].script ?? scripts[targets[index].id]
             if let raw, let words = shellWords(raw), let flag = words.firstIndex(of: "--open"), words.indices.contains(flag + 1) {
@@ -440,13 +498,23 @@ enum ProjectProfiles {
         if manager == nil, !scripts.isEmpty { notes.append("声明了不支持的包管理器，未生成替代命令。") }
         for index in targets.indices {
             let target = targets[index]
+            if target.directory == root.path, DevelopmentRuntime.usesSimulator(target.command, root: root) {
+                targets[index].usesSimulator = true
+            }
             if let issue = TargetRuntime.environmentIssue(target) { targets[index].environmentIssue = issue }
             else if target.kind != .tool {
                 do { try DevelopmentRuntime.validate(localCommand(target, owner: root.path), root: URL(fileURLWithPath: target.directory)) }
                 catch { targets[index].environmentIssue = error.localizedDescription }
             }
         }
-        let result = ProjectProfile(path: root.path, targets: targets, notes: notes)
+        let primary: [LaunchTarget.Kind]?
+        if extensionProject { primary = [.browserExtension] }
+        else if desktop { primary = [.desktop] }
+        else if expo { primary = [.ios, .android] }
+        else if miniapp { primary = [.miniapp] }
+        else { primary = nil }
+        var result = ProjectProfile(path: root.path, targets: targets, notes: notes, primaryKinds: primary)
+        result.resolveDevelopment(scripts: scripts)
         cacheLock.lock()
         if cache.count > 500 { cache.removeAll(keepingCapacity: true) }
         cache[cacheKey] = (Date(), result)

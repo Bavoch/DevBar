@@ -18,6 +18,7 @@ enum DevelopmentRuntime {
         let reason: String
         var child: LiveProcess? = nil
         var runToken: String? = nil
+        var previousSimulatorProcesses: [Int: String]? = nil
     }
     static func stateURL(_ path: String, target: String? = ProcessInfo.processInfo.environment["DEVBAR_TARGET_ID"]) -> URL {
         return ProjectStore().directory.appendingPathComponent("development/" + TargetRuntime.key(target.map { path + "\n" + $0 } ?? path) + ".json")
@@ -89,6 +90,11 @@ enum DevelopmentRuntime {
         }
         return result
     }
+    static func usesSimulator(_ command: String, root: URL) -> Bool {
+        let body = expanded(command, root: root, lifecycle: true)
+        return body.range(of: #"(?i)\b(?:simctl|iphonesimulator|emulator-[0-9]+)\b|open\s+-a\s+["']?Simulator\b|--simulator\b|platform=iOS Simulator|\b(?:expo|react-native)\s+run[:-]ios\b(?![^;&|]*--device\b)"#, options: .regularExpression) != nil
+    }
+
     static func validate(_ command: String, root: URL) throws {
         let text = expanded(command, root: root, lifecycle: true)
         var quote: Character?, escaped = false
@@ -129,6 +135,7 @@ enum DevelopmentRuntime {
            words[0] == "exec", URL(fileURLWithPath: words[1]).lastPathComponent == "DevBar",
            words[2] == "--run-target", words[4] == "--target",
            words.count == 6 || words[6] == "--headless" {
+            if command == ProjectProfiles.runner(root.path, id: "extension"), TargetRuntime.validUnpackedSource(root) { return }
             throw failure("请设置项目原本的 dev/watch 开发命令；普通启动不使用 DevBar 构建适配器")
         }
         let installed = [#"__development_build_output__"#, #"\btauri\s+build\b"#,
@@ -144,7 +151,7 @@ enum DevelopmentRuntime {
         }
     }
 
-    enum ReadyCheck { case process, endpoint, session, executable, application }
+    enum ReadyCheck { case process, endpoint, session, simulator, executable, application }
 
     static func launchContext(_ command: String, root: URL) -> (String, URL) {
         let directory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["DEVBAR_TARGET_DIRECTORY"] ?? root.path)
@@ -156,6 +163,10 @@ enum DevelopmentRuntime {
         let (command, directory) = launchContext(command, root: root)
         let words = ProjectProfiles.shellWords(command) ?? []
         if words.contains("--run-target"), kind.map({ [.desktop, .ios, .browserExtension].contains($0) }) == true { return .session }
+        if kind == .ios, ProcessInfo.processInfo.environment["DEVBAR_PHYSICAL_DEVICE"] != "1",
+           ProcessInfo.processInfo.environment["DEVBAR_TARGET_ID"]?.split(separator: ":").last == "ios" {
+            return .simulator
+        }
         let expanded = expanded(command, root: directory)
         if expanded.range(of: #"(?:^|[\s/])(?:swift|cargo|go)\s+run\b"#, options: .regularExpression) != nil { return .executable }
         if kind == .web || kind == .staticWeb { return .endpoint }
@@ -163,9 +174,20 @@ enum DevelopmentRuntime {
         return .process
     }
 
-    static func ready(_ check: ReadyCheck, path: String, child: LiveProcess, products: Set<String> = []) -> Bool {
+    static func ready(_ check: ReadyCheck, path: String, child: LiveProcess, products: Set<String> = [], previousSimulatorProcesses: [Int: String]? = nil) -> Bool {
         if check == .process { return CommandExecution.alive(child) }
         if check == .session { return TargetRuntime.session(path, targetOnly: true) != nil }
+        if check == .simulator {
+            guard let id = ProcessInfo.processInfo.environment["DEVBAR_TARGET_ID"],
+                  let table = try? ProcessTable.read(), let configs = try? ProjectStore().load(),
+                  let previous = previousSimulatorProcesses,
+                  let target = ProjectProfiles.profile(path).targets.first(where: { $0.id == id }),
+                  let session = SimulatorDiscovery.uniqueSession(directory: target.directory, saved: configs, table: table, previous: previous) else { return false }
+            do {
+                try TargetRuntime.record(path: path, target: target, pid: session.pid, device: session.device, bundle: session.bundleID)
+                return true
+            } catch { return false }
+        }
         guard let processes = try? CommandExecution.descendants(child), !processes.isEmpty else { return false }
         if check == .application {
             if TargetRuntime.session(path, targetOnly: true) != nil { return true }
@@ -209,10 +231,13 @@ enum DevelopmentRuntime {
         guard FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw failure("无法创建开发日志") }
         let output = try FileHandle(forReadingFrom: log)
         defer { try? output.close(); try? FileManager.default.removeItem(at: log) }
+        let kind = LaunchTarget.Kind(rawValue: ProcessInfo.processInfo.environment["DEVBAR_TARGET_KIND"] ?? "")
+        let check = readiness(command, kind: kind, root: root)
+        var previousSimulatorProcesses: [Int: String]?
         var child: LiveProcess?
         func record(_ phase: Phase, _ reason: String) throws {
             try ProjectStore().write(State(supervisor: identity, phase: phase, reason: reason, child: child,
-                runToken: ProcessInfo.processInfo.environment["DEVBAR_RUN_TOKEN"]), to: file)
+                runToken: ProcessInfo.processInfo.environment["DEVBAR_RUN_TOKEN"], previousSimulatorProcesses: previousSimulatorProcesses), to: file)
             print("DevBar: " + reason); fflush(stdout)
         }
         func drain() throws {
@@ -247,14 +272,17 @@ enum DevelopmentRuntime {
                 source.resume()
                 return source
             }
+            if check == .simulator {
+                // CoreSimulator launches apps outside the command tree. An already running app remains independent.
+                previousSimulatorProcesses = try ProcessTable.read().filter { $0.value.executable.contains("/CoreSimulator/Devices/") }.mapValues(\.signature)
+            }
             child = try LaunchIsolation.spawn(executable: "/bin/zsh",
                 arguments: ["-lc", CommandExecution.bootstrap, "DevBar development", root.path, command],
                 directory: root.path, log: log, errorLog: nil,
-                environment: ["DEVBAR_PROJECT_PATH": root.path, "DEVBAR_DEVELOPMENT": "1"])
+                environment: ["DEVBAR_PROJECT_PATH": root.path, "DEVBAR_DEVELOPMENT": "1"],
+                abandonProcessGroup: ProcessInfo.processInfo.environment["DEVBAR_TARGET_ID"] != ProjectProfile.workspaceID)
             try record(.starting, "正在启动项目开发命令…")
         }
-        let kind = LaunchTarget.Kind(rawValue: ProcessInfo.processInfo.environment["DEVBAR_TARGET_KIND"] ?? "")
-        let check = readiness(command, kind: kind, root: root)
         let (_, directory) = launchContext(command, root: root)
         let products = Set(ProjectProfiles.swiftProducts(ProjectProfiles.text(directory.appendingPathComponent("Package.swift")) ?? ""))
         var awaitingReady = check != .process
@@ -272,7 +300,7 @@ enum DevelopmentRuntime {
                 if code != 0 { throw CommandExit(code: code) }
                 return
             }
-            if awaitingReady, ready(check, path: root.path, child: live, products: products) {
+            if awaitingReady, ready(check, path: root.path, child: live, products: products, previousSimulatorProcesses: previousSimulatorProcesses) {
                 awaitingReady = false
                 try record(.watching, "项目运行实例已确认；热更新和应用权限由项目自身管理")
             }

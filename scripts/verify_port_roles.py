@@ -80,12 +80,12 @@ threading.Event().wait()
         assert len(found['listeners']) == len(ports), 'Every listener must remain accounted for'
         menus = json.loads(subprocess.check_output([binary, '--menu-json'], timeout=30))
         menu = next(row['items'] for row in menus if row['title'] == project.name)
-        copies = [row for row in walk(menu) if row.get('action') == 'copyURL:']
+        pages = [row for row in walk(menu) if row.get('action') == 'openURL:']
         expected_urls = {f"{e['scheme']}://localhost:{e['port']}" for e in found['entryPoints']}
-        assert {row['value'] for row in copies} == expected_urls
+        assert {row['value'] for row in pages} == expected_urls
         assert elapsed < 12, 'Protocol probing must remain bounded and parallel'
         print('PASS: HTML, JSON API, auth service/login, GET-only, redirects, HTML 404, debugger HTML, raw TCP, JSON suffix and WebSocket-upgrade responses')
-        print('PASS: all listeners explained; page addresses copyable; scan bounded to %.2fs' % elapsed)
+        print('PASS: all listeners explained; only page addresses offered for opening; scan bounded to %.2fs' % elapsed)
     finally:
         try: os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError: pass

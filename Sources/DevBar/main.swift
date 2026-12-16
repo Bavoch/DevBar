@@ -9,8 +9,7 @@ func cliValue(_ flag: String) -> String? {
 }
 
 if cliArguments.count == 2 && ["--version", "version"].contains(cliArguments[1]) {
-    let info = Bundle.main.infoDictionary ?? [:]
-    print("DevBar \(info["DevBarReleaseVersion"] as? String ?? info["CFBundleShortVersionString"] as? String ?? "development") (\(info["CFBundleVersion"] as? String ?? "unpackaged"))")
+    print(AppInfo().commandLineVersion)
 } else if let path = cliValue("--runtime-source"), let target = cliValue("--target") {
     do {
         let plan = try ManagedSync.plan(path: path, target: target)
@@ -21,6 +20,9 @@ if cliArguments.count == 2 && ["--version", "version"].contains(cliArguments[1])
         print(String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self)); exit(0)
     } catch { fputs("DevBar: \(error.localizedDescription)\n", stderr); exit(1) }
 
+} else if let path = cliValue("--run-workspace") {
+    do { try ProjectProfiles.profile(path).runWorkspace() }
+    catch { fputs("DevBar: \(error.localizedDescription)\n", stderr); exit(1) }
 } else if let path = cliValue("--develop-project"), let command = cliValue("--development-command") {
     do { try DevelopmentRuntime.run(path: path, command: command) }
     catch let error as DevelopmentRuntime.CommandExit { fputs("DevBar: \(error.localizedDescription)\n", stderr); exit(Int32(error.code)) }
@@ -145,14 +147,16 @@ if cliArguments.count == 2 && ["--version", "version"].contains(cliArguments[1])
     do {
         let store = ProjectStore()
         if let path = cliValue("--add-project") {
-            let config = SavedProject(name: cliValue("--name") ?? URL(fileURLWithPath: path).lastPathComponent,
+            var config = SavedProject(name: cliValue("--name") ?? URL(fileURLWithPath: path).lastPathComponent,
                 path: path, command: cliValue("--command") ?? ProjectStore.suggestion(path))
+            config.customDevelopmentCommand = cliValue("--command") != nil ? true : nil
             try store.save(config)
             print(config.id)
         } else if let id = cliValue("--select-target") {
             guard var config = try store.load().first(where: { $0.id == id }),
                   let target = ProjectProfiles.profile(config.path).targets.first(where: { $0.id == cliValue("--target") }) else { throw failure("请选择有效运行目标") }
             config.targetID = target.id; config.command = target.command
+            config.customDevelopmentCommand = true
             try store.save(config, existingOnly: true); print("Selected")
         } else if cliArguments.contains("--list-projects") {
             let data = try JSONEncoder().encode(store.load())
@@ -165,6 +169,7 @@ if cliArguments.count == 2 && ["--version", "version"].contains(cliArguments[1])
                 config.targetID = target.id; config.command = target.command
             }
             if cliArguments.contains("--start-project") || cliArguments.contains("--restart-project") {
+                if cliValue("--target") == nil { config = ProjectProfiles.profile(config.path).developmentConfiguration(config) }
                 if cliArguments.contains("--restart-project"), cliValue("--target") == nil {
                     let observed = try Discovery.scan(knownPaths: [config.path], light: true, onlyPaths: [config.path]).first { $0.path == config.path }
                     try ProjectRunner.restartProject(config, store: store, observed: observed)
@@ -177,7 +182,13 @@ if cliArguments.count == 2 && ["--version", "version"].contains(cliArguments[1])
                     Thread.sleep(forTimeInterval: 0.2)
                 }
             } else if cliArguments.contains("--stop-project") {
-                let outcome = try ProjectRunner.stop(path: config.path, store: store, targetID: cliValue("--target")).outcome
+                let outcome: ProjectRunner.StopOutcome
+                if let target = cliValue("--target") {
+                    outcome = try ProjectRunner.stop(path: config.path, store: store, targetID: target).outcome
+                } else {
+                    outcome = try ProjectRunner.stopProject(path: config.path, store: store)
+                }
+                if case .forceStopped(let remaining) = outcome, !remaining.isEmpty { throw failure("尚有项目进程正在停止，请稍后重试") }
                 if case .stillRunning = outcome { throw failure("尚未停止，请保存当前工作后重试") }
                 print("Stopped")
             } else {
@@ -210,6 +221,7 @@ if cliArguments.count == 2 && ["--version", "version"].contains(cliArguments[1])
                 projects[index].freshness = phase
             }
         }
+        projects = ProjectIdentity.projects(projects, owners: ProjectIdentity.owners(saved: saved))
         if let output = cliValue("--render-panel") {
             try MainActor.assumeIsolated {
                 NSApplication.shared.setActivationPolicy(.prohibited)

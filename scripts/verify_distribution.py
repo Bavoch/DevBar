@@ -2,6 +2,7 @@
 from pathlib import Path
 import json,os,shutil,subprocess,tempfile
 ROOT=Path(__file__).resolve().parents[1]
+assert (ROOT/'icon.png').read_bytes() == (ROOT/'Sources/DevBar/Resources/AppIcon.png').read_bytes(), 'About icon must match the product icon master'
 with tempfile.TemporaryDirectory(prefix='Relocated product ',dir=ROOT/'work') as folder:
     base=Path(folder);app=base/'DevBar Product.app'
     shutil.copytree(ROOT/'dist/DevBar.app',app,symlinks=True)
@@ -19,6 +20,8 @@ with tempfile.TemporaryDirectory(prefix='Relocated product ',dir=ROOT/'work') as
         assert (app/'Contents/Resources'/document).is_file(), document
     icon = app/'Contents/Resources'/info['CFBundleIconFile']
     assert icon.read_bytes().startswith(b'icns'), icon
+    about_icon = app/'Contents/Resources/DevBar_DevBar.bundle/AppIcon.png'
+    assert about_icon.read_bytes() == (ROOT/'icon.png').read_bytes(), 'Relocated About icon must be self-contained'
     project=base/'Independent project';project.mkdir()
     (project/'package.json').write_text(json.dumps({'scripts':{'dev':'python3 -m http.server 0 --bind 127.0.0.1'}}))
     env=dict(os.environ,DEVBAR_CLI_DIR=str(base/'bin'),DEVBAR_DATA_DIR=str(base/'state'))

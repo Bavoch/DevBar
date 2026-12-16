@@ -20,6 +20,7 @@ struct MenuSnapshot: Codable {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let projectMoreID = NSUserInterfaceItemIdentifier("project-more")
     private var item: NSStatusItem!
     private let menu = NSMenu()
     private let panel = ProjectPanelView()
@@ -30,11 +31,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var projects: [Project] = []
     private var error: String?
     private var menuOpen = false
-    private let store = ProjectStore()
+    private let store: ProjectStore
     private let activityQueue = DispatchQueue(label: "local.devbar.activity", qos: .utility)
     private var saved: [SavedProject] = []
     private var runs: [String: RunRecord] = [:]
     private var presentation = ProjectPresentation()
+    private var pendingActivityWrites = 0
     private var operations: [String: String] = [:]
     private var messages: [String: String] = [:]
     private var launchDeadlines: [String: Date] = [:]
@@ -42,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let token: String
         let kind: LaunchTarget.Kind?
         let deadline: Date
+        var onRegularRefresh = false
     }
     private var pendingOpens: [String: PendingOpen] = [:]
     private var lastScanStarted = Date.distantPast
@@ -50,6 +53,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let iconLoader = ProjectIconLoader()
     private var iconAssets: [String: ProjectIconAsset] = [:]
     private var projectImages: [String: NSImage] = [:]
+    init(store: ProjectStore = ProjectStore()) {
+        self.store = store
+        super.init()
+    }
     private lazy var fallbackIcon: NSImage? = {
         let icon = NSImage(systemSymbolName: "folder", accessibilityDescription: "项目")
         icon?.size = NSSize(width: 16, height: 16)
@@ -70,7 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private var pollInterval: TimeInterval {
-        if !operations.isEmpty || !pendingOpens.isEmpty || launchDeadlines.values.contains(where: { $0 > Date() }) { return 1 }
+        if !operations.isEmpty || pendingOpens.values.contains(where: { !$0.onRegularRefresh }) || launchDeadlines.values.contains(where: { $0 > Date() }) { return 1 }
         return menuOpen ? 3 : 10
     }
 
@@ -78,8 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.projects = projects
         self.saved = (try? store.load()) ?? []
         let table = (try? ProcessTable.read()) ?? [:]
-        presentation = ProjectPresentation.read(saved: saved, store: store, table: table)
-        runs = presentation.runs
+        applyPresentation(ProjectPresentation.read(saved: saved, store: store, table: table))
+        self.projects = ProjectIdentity.projects(self.projects, owners: presentation.projectOwners)
         applyIcons(iconLoader.load(paths: saved.map(\.path) + projects.map(\.path)))
         rebuild()
         return menu.items.map(MenuSnapshot.init)
@@ -90,8 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         // Packaged apps keep SwiftPM resources in Contents/Resources; direct
         // SwiftPM builds use the generated module bundle beside the executable.
-        let statusResources = Bundle.main.url(forResource: "DevBar_DevBar", withExtension: "bundle")
-            .flatMap { Bundle(url: $0) } ?? Bundle.module
+        let statusResources = AppInfo.resources
         let statusIcon = statusResources.url(forResource: "StatusBarIconTemplate", withExtension: "png")
             .flatMap { NSImage(contentsOf: $0) }
         statusIcon?.size = NSSize(width: 18, height: 18)
@@ -115,6 +121,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         RunLoop.main.add(timer!, forMode: .common)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard pendingActivityWrites > 0 else { return .terminateNow }
+        activityQueue.async {
+            DispatchQueue.main.async { sender.reply(toApplicationShouldTerminate: true) }
+        }
+        return .terminateLater
     }
 
     private func preparePanel() {
@@ -188,6 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         ], entryPoints: [], auxiliaryServices: [], freshness: RuntimeFreshness(state: run.targetID == nil ? .current : .starting, reason: "正在确认运行状态")))
                     }
                 }
+                projects = ProjectIdentity.projects(projects, owners: presentation.projectOwners)
                 let savedByPath = Dictionary(uniqueKeysWithValues: saved.map { ($0.path, $0) })
                 for index in projects.indices {
                     guard let config = savedByPath[projects[index].path] else { continue }
@@ -207,7 +222,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 switch result {
                 case .success(let state):
-                    self.projects = state.0; self.saved = state.1; self.presentation = state.2; self.runs = state.2.runs
+                    self.projects = state.0; self.saved = state.1
+                    self.applyPresentation(state.2)
                     self.applyIcons(state.3)
                     self.openReadyProjects()
                     self.error = nil
@@ -245,33 +261,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updatePanel()
     }
 
+    private func applyPresentation(_ state: ProjectPresentation) {
+        var latest = state
+        // Discovery may finish after a user action with an older activity snapshot.
+        latest.activity.merge(presentation.activity, uniquingKeysWith: max)
+        latest.activity = ProjectIdentity.activity(latest.activity, owners: latest.projectOwners)
+        presentation = latest
+        runs = latest.runs
+    }
+
     private func updatePanel() {
         let running = Dictionary(uniqueKeysWithValues: projects.map { ($0.path, $0) })
-        let configs = Dictionary(uniqueKeysWithValues: saved.map { ($0.path, $0) })
+        let configs = Dictionary(uniqueKeysWithValues: saved.filter { presentation.projectOwners[$0.path] == nil }.map { ($0.path, $0) })
         let models: [PanelProject] = menu.items.compactMap { row in
             guard let path = row.representedObject as? String, let child = row.submenu else { return nil }
             let project = running[path]
             let open = child.items.first { $0.identifier?.rawValue == "entry-0" && ($0.action != nil || $0.submenu != nil) }
             let control = child.items.first { $0.identifier?.rawValue == "control" }
+            let isOwnApp = open?.action == #selector(openOwnPanel)
+            let typeLabel = presentation.projectTypeLabel(config: configs[path], project: project, isOwnApp: isOwnApp)
             let activity = project.flatMap { project -> String? in
                 guard project.isRunning else { return nil }
-                return open?.action == #selector(openOwnPanel) ? "桌面应用" : project.activityDetail
+                return isOwnApp ? typeLabel : project.activityDetail
             }
+            let needsConfiguration = control?.action == #selector(editProject(_:))
             let detail = messages[path] ?? operations[path]
                 ?? activity
-                ?? (project?.freshness?.state == .starting ? "启动中"
+                ?? (needsConfiguration ? "待配置启动方式" : project?.freshness?.state == .starting ? "启动中"
                     : (launchFailed(project, config: configs[path]) ? "运行失败" : "已停止"))
-            let options = NSMenu()
-            if let copied = child.copy() as? NSMenu {
-                for entry in copied.items { copied.removeItem(entry); options.addItem(entry) }
-            }
-            return PanelProject(path: path, name: row.title, detail: detail,
+            return PanelProject(path: path, name: row.title, typeLabel: typeLabel, detail: detail,
                 isRunning: project?.isRunning == true,
                 icon: projectImages[path] ?? fallbackIcon,
-                open: open, control: control, more: options,
-                operation: operations[path] ?? (project?.freshness?.state == .starting && project?.isRunning != true ? "启动中" : nil))
+                open: open, control: control, more: panelOptions(from: child),
+                operation: operations[path] ?? (project?.freshness?.state == .starting && project?.isRunning != true ? "启动中" : nil),
+                needsConfiguration: needsConfiguration)
         }
         panel.update(models, running: projects.filter(\.isRunning).count, error: error, scanning: scanning)
+    }
+
+    private func panelOptions(from projectMenu: NSMenu) -> NSMenu {
+        let options = NSMenu()
+        let items = projectMenu.items.flatMap { item in
+            item.identifier == Self.projectMoreID ? (item.submenu?.items ?? []) : [item]
+        }
+        var needsSeparator = false
+        for item in items {
+            if item.identifier?.rawValue == "entry-0" || item.action == #selector(stopProject(_:)) { continue }
+            if item.isSeparatorItem {
+                needsSeparator = options.numberOfItems > 0
+                continue
+            }
+            if needsSeparator {
+                options.addItem(.separator())
+                needsSeparator = false
+            }
+            options.addItem(item.copy() as! NSMenuItem)
+        }
+        return options
     }
 
     func renderPanel(_ projects: [Project], to path: String) throws {
@@ -327,7 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let error { note(error, to: root) }
         let running = Dictionary(uniqueKeysWithValues: projects.map { ($0.path, $0) })
-        let configs = Dictionary(uniqueKeysWithValues: saved.map { ($0.path, $0) })
+        let configs = Dictionary(uniqueKeysWithValues: saved.filter { presentation.projectOwners[$0.path] == nil }.map { ($0.path, $0) })
         let paths = Set(running.keys).union(configs.keys).sorted { left, right in
             let a = running[left]?.isRunning == true, b = running[right]?.isRunning == true
             if a != b { return a }
@@ -368,26 +414,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else if failed { note("运行失败", to: child) }
         child.addItem(.separator())
         if let operation = operations[config.path] { addOperationControl(operation, path: config.path, to: child) }
-        else { add(failed ? "重试" : "运行", action: #selector(startProject(_:)), value: config.id, to: child).identifier = NSUserInterfaceItemIdentifier("control") }
-        let logInline = failed && presentation.logs.contains(config.id)
-        if logInline { add("查看日志", action: #selector(showLog(_:)), value: config.id, to: child) }
-        let more = makeMoreMenu(path: config.path, config: config, includeLog: !logInline)
+        else if presentation.needsLaunchConfiguration(config) {
+            add("设置", action: #selector(editProject(_:)), value: config.id, to: child).identifier = NSUserInterfaceItemIdentifier("control")
+        } else { add(failed ? "重试" : "运行", action: #selector(startProject(_:)), value: config.id, to: child).identifier = NSUserInterfaceItemIdentifier("control") }
+        let more = NSMenu()
+        addManagementItems(path: config.path, config: config, includeSettings: !presentation.needsLaunchConfiguration(config), to: more)
         child.addItem(.separator())
-        addSubmenu("更多", child: more, to: child)
+        addSubmenu("更多", child: more, to: child).identifier = Self.projectMoreID
         return child
-    }
-
-    private func webpageURL(_ listener: Listener, config: SavedProject?) -> String {
-        if let config, let target = presentation.selected(config), target.kind == .staticWeb, let file = target.container {
-            let name = URL(fileURLWithPath: file).lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "?#"))) ?? ""
-            return listener.url + "/" + name
-        }
-        return listener.url
     }
 
     private func makeProjectMenu(_ project: Project) -> NSMenu {
         let config = saved.first(where: { $0.path == project.path })
-        let expectsDesktop = config.flatMap { presentation.selected($0) }?.kind == .desktop
+        let selectedTarget = config.flatMap { presentation.selected($0) }
+        let expectsDesktop = selectedTarget?.kind == .desktop
+        let acceptsSimulatorSession = !expectsDesktop && selectedTarget?.physicalDevice != true && selectedTarget?.id != ProjectProfile.workspaceID
         let ownsThisApp = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path.hasPrefix(project.path + "/")
         let child = NSMenu()
         note(displayPath(project.path), to: child)
@@ -395,7 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         child.addItem(.separator())
         if ownsThisApp {
             add("打开应用", action: #selector(openOwnPanel), value: project.path, to: child).identifier = NSUserInterfaceItemIdentifier("entry-0")
-        } else if let session = project.session {
+        } else if let session = project.session, session.kind != .ios || acceptsSimulatorSession {
             let row = add(session.kind == .browserExtension ? "打开插件" : session.kind == .ios ? "打开模拟器" : "打开应用", action: #selector(openTargetSession(_:)), value: project.path, to: child)
             row.identifier = NSUserInterfaceItemIdentifier("entry-0")
         } else if let desktop = project.desktop, desktop.canOpen {
@@ -405,27 +446,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if !expectsDesktop, project.entryPoints.count > 1 {
             let addresses = NSMenu()
             for listener in project.entryPoints {
-                add("localhost:\(listener.port)", action: #selector(openURL(_:)), value: webpageURL(listener, config: config), to: addresses)
+                add("localhost:\(listener.port)", action: #selector(openURL(_:)), value: listener.url, to: addresses)
             }
             addSubmenu("打开网页", child: addresses, to: child)
             child.items.last?.identifier = NSUserInterfaceItemIdentifier("entry-0")
         } else if !expectsDesktop, let listener = project.entryPoints.first {
-            add("打开网页", action: #selector(openURL(_:)), value: webpageURL(listener, config: config), to: child).identifier = NSUserInterfaceItemIdentifier("entry-0")
+            add("打开网页", action: #selector(openURL(_:)), value: listener.url, to: child).identifier = NSUserInterfaceItemIdentifier("entry-0")
         }
         let managed = !(presentation.activeTargets[project.path] ?? []).isEmpty
         let failed = launchFailed(project, config: config)
         if project.freshness?.state == .starting, !project.isRunning, operations[project.path] == nil {
             note("启动中", to: child).identifier = NSUserInterfaceItemIdentifier("entry-0")
         }
+        let more = NSMenu()
         if let operation = operations[project.path] {
             addOperationControl(operation, path: project.path, to: child)
         } else if managed, let config, let run = runs[config.id] {
             let count = presentation.activeTargets[config.path]?.count ?? 0
             let retry = failed && count == 1 && (run.targetID == nil || run.targetID == presentation.selectedTargets[config.path])
-            let value = project.path
-            let row = add(retry ? "重试" : "停止", action: retry ? #selector(restartProject(_:)) : #selector(stopProject(_:)),
-                          value: retry ? config.id : value, to: child)
+            let row = add(retry ? "重试" : "停止", action: retry ? #selector(retryProject(_:)) : #selector(stopProject(_:)),
+                          value: retry ? config.id : project.path, to: child)
             row.identifier = NSUserInterfaceItemIdentifier("control")
+            if retry { add("停止", action: #selector(stopProject(_:)), value: project.path, to: more) }
         } else {
             let row = add("停止", action: #selector(stopProject(_:)), value: project.path, to: child)
             row.identifier = NSUserInterfaceItemIdentifier("control")
@@ -433,56 +475,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !row.isEnabled { row.toolTip = "暂时无法确认运行进程，请刷新后重试" }
         }
         child.addItem(.separator())
-        let more = NSMenu()
-        if (project.desktop?.pid != nil || project.session != nil), !project.entryPoints.isEmpty {
-            let pages = NSMenu()
-            for listener in project.entryPoints {
-                add(listener.url, action: #selector(openURL(_:)), value: listener.url, to: pages)
-            }
-            addSubmenu("附属网页", child: pages, to: more)
-        }
-        for listener in project.entryPoints {
-            let title = project.entryPoints.count == 1 ? "复制地址" : "复制 :\(listener.port)"
-            add(title, action: #selector(copyURL(_:)), value: listener.url, to: more)
-        }
-        if !project.entryPoints.isEmpty { more.addItem(.separator()) }
-        if child.items.contains(where: { $0.identifier?.rawValue == "control" && $0.action == #selector(restartProject(_:)) }) {
-            add("停止", action: #selector(stopProject(_:)), value: project.path, to: more)
-        }
-        let management = makeMoreMenu(path: project.path, config: config)
-        for row in management.items { management.removeItem(row); more.addItem(row) }
-        addSubmenu("更多", child: more, to: child)
+        addManagementItems(path: project.path, config: config, to: more)
+        addSubmenu("更多", child: more, to: child).identifier = Self.projectMoreID
         return child
     }
 
-    private func makeMoreMenu(path: String, config: SavedProject?, includeLog: Bool = true) -> NSMenu {
-        let more = NSMenu()
-        if let config {
-            if projects.contains(where: { $0.path == path }), operations[path] == nil {
-                add("重启", action: #selector(restartProject(_:)), value: config.id, to: more)
-            }
-            let targets = presentation.profiles[path]?.targets ?? []
-            if targets.count > 1 || config.targetID.map({ id in !targets.contains { $0.id == id } }) == true
-                || !config.command.isEmpty && !targets.isEmpty && presentation.selected(config) == nil {
-                let choices = NSMenu()
-                for target in targets {
-                    let active = presentation.activeTargets[path]?.contains(target.id) == true
-                    let phase = presentation.targetPhases[path]?[target.id]
-                    let status = phase == .failed ? "运行失败" : (phase == .starting ? "启动中" : (active ? "运行中" : "已停止"))
-                    let chooseOnly = projects.contains(where: { $0.path == path }) && (presentation.activeTargets[path] ?? []).isEmpty
-                    let row = add(chooseOnly ? target.title : target.title + " · " + status,
-                        action: chooseOnly ? #selector(selectTarget(_:)) : #selector(toggleTarget(_:)), value: config.id + "\n" + target.id, to: choices)
-                    if chooseOnly { row.state = config.targetID == target.id || config.command == target.command ? .on : .off }
-                    row.isEnabled = operations[path] == nil
-                    row.toolTip = target.environmentIssue.map { ProjectFeedback.message($0) }
-                }
-                addSubmenu("运行方式", child: choices, to: more)
-                more.addItem(.separator())
-            }
-        }
-
+    private func addManagementItems(path: String, config: SavedProject?, includeSettings: Bool = true, to more: NSMenu) {
         if config == nil, projects.contains(where: { $0.path == path }) {
-            add("重启", action: #selector(restartObservedProject(_:)), value: path, to: more).isEnabled = operations[path] == nil
             add("设置…", action: #selector(editObservedProject(_:)), value: path, to: more).isEnabled = operations[path] == nil
         }
 
@@ -495,10 +494,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         add("打开目录", action: #selector(reveal(_:)), value: path, to: more)
         if let config {
-            if operations[path] == nil { add("设置…", action: #selector(editProject(_:)), value: config.id, to: more) }
-            if includeLog && presentation.logs.contains(config.id) {
-                add("查看日志", action: #selector(showLog(_:)), value: config.id, to: more)
-            }
+            if includeSettings && operations[path] == nil { add("设置…", action: #selector(editProject(_:)), value: config.id, to: more) }
             if operations[path] == nil {
                 more.addItem(.separator())
                 let remove = add("移除", action: #selector(removeProject(_:)), value: config.id, to: more)
@@ -506,7 +502,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if !remove.isEnabled { remove.toolTip = "请先停止项目" }
             }
         }
-        return more
     }
 
     private func updateProjectMenus() { rebuild() }
@@ -560,6 +555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func verifyNativeMenu() {
+        AppInfo.verify()
         let first = SavedProject(name: "Web project", path: "/fixture/web", command: "npm run dev")
         let second = SavedProject(name: "API service", path: "/fixture/api", command: "python app.py")
         saved = [first, second]
@@ -575,7 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         assertSystemItems(menu)
         precondition(menu.items.filter { $0.representedObject is String && $0.submenu != nil }.count == 2)
         assertSystemItems(menu)
-        let listener = Listener(pid: 101, port: 5173, process: "node")
+        let listener = Listener(pid: 101, port: 5173, process: "node", runToken: "auto-open")
         let run = RunRecord(token: "auto-open", pid: 101, signature: "fixture", startedAt: Date(), exitCode: nil, targetID: "dev")
         runs[first.id] = run
         presentation.activeTargets[first.path] = ["dev"]
@@ -583,7 +579,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pendingOpens[first.path] = PendingOpen(token: run.token, kind: .web, deadline: Date().addingTimeInterval(180))
         precondition(takeReadyOpen(path: first.path) == nil && pendingOpens[first.path] != nil,
                      "Wait for a verified webpage entry")
-        projects[0] = Project(path: first.path, name: first.name, listeners: [listener], processes: [], entryPoints: [listener], auxiliaryServices: [])
+        let sibling = Listener(pid: 102, port: 4000, process: "node", runToken: "earlier-target")
+        projects[0] = Project(path: first.path, name: first.name, listeners: [sibling, listener], processes: [],
+                              entryPoints: [sibling, listener], auxiliaryServices: [])
         let automatic = takeReadyOpen(path: first.path)
         precondition(automatic?.action == #selector(openURL(_:)) && automatic?.representedObject as? String == listener.url)
         precondition(takeReadyOpen(path: first.path) == nil, "Auto-open once per launch")
@@ -608,12 +606,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         print("PASS: standard NSMenu action routing without custom menu views or attributed styling; project submenus retained")
         let desktopTarget = LaunchTarget(id: "dev", title: "桌面端", kind: .desktop, directory: first.path, command: first.command)
         presentation.profiles[first.path] = ProjectProfile(path: first.path, targets: [desktopTarget], notes: [])
+        precondition(presentation.projectTypeLabel(config: first, project: nil, isOwnApp: false) == "桌面应用")
+        precondition(presentation.projectTypeLabel(config: first, project: projects[0], isOwnApp: false) == "桌面应用")
+        precondition(presentation.projectTypeLabel(config: nil, project: projects[0], isOwnApp: false) == "网页应用")
+        precondition(presentation.projectTypeLabel(config: second, project: nil, isOwnApp: false) == "类型待识别")
         precondition(!makeProjectMenu(projects[0]).items.contains { $0.action == #selector(openURL(_:)) },
                      "A selected desktop target must not silently open its renderer in a browser")
         let ownPath = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
         let own = Project(path: ownPath, name: "DevBar", listeners: [], processes: [], entryPoints: [], auxiliaryServices: [])
         precondition(makeProjectMenu(own).items.contains { $0.action == #selector(openOwnPanel) })
         print("PASS: selected desktop entries never fall back to browser renderers; DevBar opens its own panel")
+        verifyAutomaticOrder()
+    }
+
+    private func verifyAutomaticOrder() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("DevBar automatic-order-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let isolated = ProjectStore(directory: folder)
+        let fixture = AppDelegate(store: isolated)
+        let entries = ["Alpha", "Beta", "Gamma", "Delta"].map {
+            SavedProject(name: $0, path: "/fixture/" + $0.lowercased(), command: "echo fixture")
+        }
+        fixture.saved = entries
+        func running(_ entry: SavedProject) -> Project {
+            Project(path: entry.path, name: entry.name, listeners: [], processes: [], entryPoints: [], auxiliaryServices: [])
+        }
+        func expect(_ indexes: [Int]) {
+            fixture.rebuild()
+            precondition(fixture.panel.visible.map(\.path) == indexes.map { entries[$0].path },
+                         "Running projects must precede stopped projects, with recent operations first in each group")
+        }
+        do {
+            try isolated.prepare()
+            let legacy = folder.appendingPathComponent("project-order.json")
+            let oldOrder = try JSONEncoder().encode(entries.reversed().map(\.path))
+            try oldOrder.write(to: legacy)
+            for (entry, timestamp) in zip(entries, [10.0, 30.0, 100.0, 200.0]) {
+                try isolated.recordActivity(path: entry.path, at: Date(timeIntervalSince1970: timestamp))
+            }
+            func read() -> ProjectPresentation { ProjectPresentation.read(saved: [], store: isolated, table: [:]) }
+            fixture.applyPresentation(read())
+            fixture.projects = [running(entries[0]), running(entries[1])]
+            expect([1, 0, 3, 2])
+            try isolated.recordActivity(path: entries[0].path, at: Date(timeIntervalSince1970: 400))
+            fixture.applyPresentation(read())
+            fixture.projects = [running(entries[1])]
+            expect([1, 0, 3, 2])
+            try isolated.recordActivity(path: entries[2].path, at: Date(timeIntervalSince1970: 500))
+            fixture.applyPresentation(read())
+            fixture.projects.append(running(entries[2]))
+            expect([2, 1, 0, 3])
+            fixture.projects = []
+            expect([2, 0, 3, 1])
+            let stale = read()
+            fixture.noteActivity(entries[1].path)
+            fixture.applyPresentation(stale)
+            expect([1, 2, 0, 3])
+            let deadline = Date().addingTimeInterval(5)
+            while fixture.pendingActivityWrites > 0 && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            precondition(fixture.pendingActivityWrites == 0)
+            let reopened = AppDelegate(store: isolated)
+            reopened.saved = entries
+            reopened.applyPresentation(read())
+            reopened.rebuild()
+            precondition(reopened.panel.visible.map(\.path) == fixture.panel.visible.map(\.path),
+                         "Reopening must restore recent-operation sorting")
+            let retained = try Data(contentsOf: legacy)
+            precondition(retained == oldOrder, "Legacy manual order must be ignored without deleting user data")
+        } catch { preconditionFailure(error.localizedDescription) }
+        print("PASS: running/stopped automatic order, start/stop transitions, stale refresh protection, persisted recency and ignored legacy manual order")
     }
 
     func verifyMenuRefresh() {
@@ -637,8 +700,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             projects = [Project(path: path, name: "Fixture", listeners: [listener], processes: [process], entryPoints: [listener], auxiliaryServices: [])]
             updateProjectMenus()
             precondition(child.items.contains(where: { $0 === placeholder && $0.title == "打开网页" && $0.representedObject as? String == listener.url }))
-            let more = child.items.first(where: { $0.title == "更多" })!.submenu!
-            precondition(more.items.filter { $0.title == "复制地址" && $0.representedObject as? String == listener.url }.count == 1)
+            let options = panel.visible.first(where: { $0.path == path })!.more.items
+            precondition(!options.contains { $0.identifier == Self.projectMoreID || $0.identifier?.rawValue == "entry-0" || $0.action == #selector(stopProject(_:)) })
+            let directory = options.first { $0.action == #selector(reveal(_:)) }
+            precondition(directory?.target === self && directory?.representedObject as? String == path)
+            precondition(!zip(options, options.dropFirst()).contains { $0.isSeparatorItem && $1.isSeparatorItem })
             precondition(child.items.contains(where: { $0 === stop && $0.action == #selector(stopProject(_:)) }))
         }
         let endpoints = [5112, 6001].map { Listener(pid: 101, port: $0, process: "node") }
@@ -663,11 +729,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         projects = [inactiveDesktop]
         rebuild()
         precondition(placeholder.isEnabled && placeholder.action == #selector(openDesktop(_:)))
+        let management = panel.visible.first { $0.path == path }!.more.items.filter { $0.action != nil }
+        precondition(management.map(\.title) == ["打开目录", "设置…", "移除"])
         precondition(!launchFailed(inactiveDesktop, config: config) && stop.title == "停止")
         projects = [initial]
         updateProjectMenus()
         precondition(placeholder.title.contains("启动中"))
-        precondition(!child.items.first(where: { $0.title == "更多" })!.submenu!.items.contains(where: { $0.title == "复制地址" }))
         operations[path] = "停止中…"
         rebuild()
         precondition(stop.action == nil && !stop.isEnabled)
@@ -799,8 +866,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let now = Date()
         presentation.activity[path] = now
         let store = self.store
+        pendingActivityWrites += 1
         activityQueue.async {
             try? store.recordActivity(path: path, at: now)
+            DispatchQueue.main.async { self.pendingActivityWrites -= 1 }
         }
     }
 
@@ -837,11 +906,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         perform(path: config.path, message: "移除中…", reportFailure: true) { try store.remove(id) }
     }
 
-    @objc private func showLog(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String, let project = saved.first(where: { $0.id == id }) else { return }
-        if NSWorkspace.shared.open(store.logURL(id)) { noteActivity(project.path); rebuild() }
-    }
-
     private func perform(path: String, message: String, opensWhenReady: Bool = false, reportFailure: Bool = false, onSuccess: (() -> Void)? = nil, work: @escaping () throws -> Void) {
         guard operations[path] == nil else { return }
         let store = self.store
@@ -867,7 +931,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.operations[path] = nil
                 self.configRevision += 1
                 if case .success(let (_, configs, state)) = result {
-                    self.saved = configs; self.presentation = state; self.runs = state.runs
+                    self.saved = configs; self.applyPresentation(state)
                 }
                 // Before a start has published its receipt, stop is queued on this operation.
                 // Never auto-open a launch whose stop was already requested.
@@ -882,13 +946,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                    let run = activeRuns.first(where: { $0.targetID == state.selected(config)?.id })
                     ?? activeRuns.max(by: { $0.startedAt < $1.startedAt }) {
                     self.launchDeadlines[path] = Date().addingTimeInterval(30)
-                    self.pendingOpens[path] = PendingOpen(token: run.token, kind: state.selected(config)?.kind,
-                        deadline: Date().addingTimeInterval(180))
-                    self.presentation.activity[path] = Date()
+                    let opening = state.openingBehavior(config)
+                    self.pendingOpens[path] = PendingOpen(token: run.token, kind: opening.kind,
+                        deadline: Date().addingTimeInterval(180), onRegularRefresh: opening.onRegularRefresh)
+                    self.noteActivity(path)
                     self.runs[config.id] = run
                     self.presentation.activeTargets[path] = Set(activeRuns.compactMap(\.targetID))
                     self.presentation.selectedTargets[path] = run.targetID
-                    self.presentation.logs.insert(config.id)
                     self.awaitReadyOpen(path: path, token: run.token)
                     let phase = run.targetID.flatMap { state.targetPhases[path]?[$0] }
                     let freshness = RuntimeFreshness(state: phase == .failed ? .failed : .starting, reason: "正在确认运行状态")
@@ -902,7 +966,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else { self.launchDeadlines[path] = nil }
                 if case .failure(let error) = result {
                     self.messages[path] = error.localizedDescription.contains("已经运行") ? nil : ProjectFeedback.message(error)
-                    if let config = self.saved.first(where: { $0.path == path }) { self.presentation.logs.insert(config.id) }
                     if reportFailure { self.report(error) }
                 }
                 self.rebuild()
@@ -915,8 +978,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Explicit launches watch their own readiness independently of the full
     /// project-list refresh, so unrelated slow services cannot delay opening.
     private func awaitReadyOpen(path: String, token: String) {
-        guard let request = pendingOpens[path], request.token == token else { return }
-        if [.service, .script, .tool].contains(request.kind) {
+        guard let request = pendingOpens[path], request.token == token, !request.onRegularRefresh else { return }
+        if [.service, .script, .tool, .ios, .android].contains(request.kind) {
             pendingOpens[path] = nil
             return
         }
@@ -969,15 +1032,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch request.kind {
         case .desktop:
             guard project.desktop?.pid != nil || project.session?.kind == .desktop else { return nil }
-        case .ios, .browserExtension:
+        case .browserExtension:
             guard project.session?.kind == request.kind else { return nil }
         case .web, .staticWeb:
-            guard let listener = project.entryPoints.first else { return nil }
+            guard let listener = project.entryPoints.first(where: { $0.runToken == run.token }) else { return nil }
             pendingOpens[path] = nil
             let entry = NSMenuItem(title: "打开网页", action: #selector(openURL(_:)), keyEquivalent: "")
-            entry.representedObject = webpageURL(listener, config: config)
+            entry.representedObject = listener.url
             return entry
-        case .service, .script, .tool:
+        case .service, .script, .tool, .ios, .android:
             pendingOpens[path] = nil
             return nil
         default: break
@@ -1010,36 +1073,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func selectTarget(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? String else { return }
-        let parts = value.components(separatedBy: "\n")
-        guard parts.count == 2, var config = saved.first(where: { $0.id == parts[0] }),
-              let target = presentation.profiles[config.path]?.targets.first(where: { $0.id == parts[1] }) else { return }
-        config.targetID = target.id
-        config.command = target.command
-        let store = self.store
-        noteActivity(config.path)
-        perform(path: config.path, message: "保存中…", reportFailure: true) { try store.save(config, existingOnly: true) }
-    }
-
-    @objc private func toggleTarget(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? String else { return }
-        let parts = value.components(separatedBy: "\n")
-        guard parts.count == 2, var config = saved.first(where: { $0.id == parts[0] }),
-              let target = presentation.profiles[config.path]?.targets.first(where: { $0.id == parts[1] }) else { return }
-        if presentation.activeTargets[config.path]?.contains(target.id) == true, presentation.targetPhases[config.path]?[target.id] != .failed {
-            let legacy = runs[config.id]?.targetID == nil
-            let item = NSMenuItem(); item.representedObject = legacy ? config.path : config.path + "\n" + target.id; stopProject(item)
-        } else {
-            config.targetID = target.id; config.command = target.command
-            let store = self.store
-            perform(path: config.path, message: "启动中", opensWhenReady: true) {
-                try store.save(config, existingOnly: true)
-                try ProjectRunner.start(config, store: store)
-            }
-        }
-    }
-
     @objc private func openTargetSession(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String, operations[path] == nil, let session = projects.first(where: { $0.path == path })?.session else { return }
         operations[path] = "打开中…"
@@ -1055,25 +1088,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func startProject(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String, let config = saved.first(where: { $0.id == id }) else { return }
         let store = self.store
-        perform(path: config.path, message: "启动中", opensWhenReady: true) { try ProjectRunner.start(config, store: store) }
+        perform(path: config.path, message: "启动中", opensWhenReady: true) { try ProjectRunner.start(ProjectProfiles.profile(config.path).developmentConfiguration(config), store: store) }
     }
 
-    @objc private func restartProject(_ sender: NSMenuItem) {
+    @objc private func retryProject(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String, let config = saved.first(where: { $0.id == id }) else { return }
         let store = self.store
         let observed = projects.first { $0.path == config.path }
-        perform(path: config.path, message: "启动中", opensWhenReady: true) { try ProjectRunner.restartProject(config, store: store, observed: observed) }
-    }
-
-    @objc private func restartObservedProject(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String, let observed = projects.first(where: { $0.path == path }) else { return }
-        let store = self.store
-        perform(path: path, message: "启动中", opensWhenReady: true) {
-            let existing = try store.load().first { $0.path == path }
-            let config = existing ?? SavedProject(name: observed.name, path: path, command: "")
-            if existing == nil { try store.save(config) }
-            try ProjectRunner.restartProject(config, store: store, observed: observed)
-        }
+        perform(path: config.path, message: "启动中", opensWhenReady: true) { try ProjectRunner.restartProject(ProjectProfiles.profile(config.path).developmentConfiguration(config), store: store, observed: observed) }
     }
 
     @objc private func editObservedProject(_ sender: NSMenuItem) {
@@ -1109,24 +1131,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         try? store.save(SavedProject(name: observed.name, path: path, command: ""))
                     }
                     let config = try store.load().first { $0.path == path }
-                    let before = try ProcessTable.read()
-                    let owned = config.map { store.runs($0.id).filter { ProjectRunner.active($0, path: path, table: before) } } ?? []
-                    let targets: [String?] = targetID.map { [$0] } ?? (owned.isEmpty ? (observed == nil ? [nil] : []) : Array(Set(owned.map(\.targetID))))
-                    var forced = false, waiting = false, residual = Set<Int>()
-                    for target in targets {
-                        switch try ProjectRunner.stop(path: path, store: store, targetID: target).outcome {
-                        case .stopped: break
-                        case .forceStopped(let remaining): forced = true; residual.formUnion(remaining)
-                        case .stillRunning: waiting = true
-                        }
-                    }
-                    if targetID == nil, let observed, !waiting {
-                        guard !observed.controlProcesses.isEmpty || !owned.isEmpty else { throw failure("暂时无法确认运行进程，请刷新后重试") }
-                        if case .stillRunning = try ProjectRunner.stopObserved(observed) { waiting = true }
+                    let outcome: ProjectRunner.StopOutcome
+                    if let targetID {
+                        outcome = try ProjectRunner.stop(path: path, store: store, targetID: targetID).outcome
+                    } else {
+                        outcome = try ProjectRunner.stopProject(path: path, store: store, observed: observed)
                     }
                     let table = try ProcessTable.read()
                     let active = config.map { store.runs($0.id).filter { ProjectRunner.active($0, path: path, table: table) } } ?? []
-                    let outcome: ProjectRunner.StopOutcome = waiting ? .stillRunning : (forced ? .forceStopped(residual: residual.sorted()) : .stopped)
                     return (outcome, active, try store.load())
                 } catch { store.logIssue(path: path, error: error); throw error }
             }
@@ -1137,7 +1149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 switch result {
                 case .success(let (outcome, active, configs)):
                     self.saved = configs
-                    self.presentation.activity[path] = Date()
+                    self.noteActivity(path)
                     self.presentation.activeTargets[path] = Set(active.compactMap(\.targetID))
                     self.presentation.targetPhases[path] = self.presentation.targetPhases[path]?.filter { key, _ in active.contains { $0.targetID == key } }
                     if let config = self.saved.first(where: { $0.path == path }) {
@@ -1156,7 +1168,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 case .failure(let error):
                     self.messages[path] = ProjectFeedback.message(error)
-                    if let config = self.saved.first(where: { $0.path == path }) { self.presentation.logs.insert(config.id) }
                 }
                 self.rebuild()
                 self.refresh()
@@ -1164,10 +1175,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func addSubmenu(_ title: String, child: NSMenu, to parent: NSMenu) {
+    @discardableResult
+    private func addSubmenu(_ title: String, child: NSMenu, to parent: NSMenu) -> NSMenuItem {
         let row = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         row.submenu = child
         parent.addItem(row)
+        return row
     }
 
     @objc private func openDesktop(_ sender: NSMenuItem) {
@@ -1199,8 +1212,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openURL(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? String, let url = URL(string: value),
-              let project = projects.first(where: { $0.entryPoints.contains { $0.port == url.port && $0.scheme == url.scheme } }),
-              let listener = project.entryPoints.first(where: { $0.port == url.port && $0.scheme == url.scheme }), operations[project.path] == nil else { return }
+              let project = projects.first(where: { $0.entryPoints.contains { $0.url == value } }),
+              let listener = project.entryPoints.first(where: { $0.url == value }), operations[project.path] == nil else { return }
         guard let identity = project.processes.first(where: { $0.pid == listener.pid })?.identity
             ?? project.controlProcesses.first(where: { $0.pid == listener.pid }) else {
             messages[project.path] = "请刷新项目状态后重试"; rebuild(); refresh(); return
@@ -1225,12 +1238,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func copyURL(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? String else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
-    }
-
     @objc private func reveal(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
@@ -1238,8 +1245,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func showAbout() {
+        closePanel()
         NSApp.activate(ignoringOtherApps: true)
-        NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "DevBar"])
+        NSApp.orderFrontStandardAboutPanel(options: AppInfo().aboutOptions())
     }
 
     @objc private func quit() { NSApp.terminate(nil) }

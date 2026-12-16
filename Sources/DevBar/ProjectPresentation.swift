@@ -8,8 +8,8 @@ struct ProjectPresentation {
     var activeTargets: [String: Set<String>] = [:]
     var targetPhases: [String: [String: DevelopmentRuntime.Phase]] = [:]
     var runs: [String: RunRecord] = [:]
-    var logs: Set<String> = []
     var activity: [String: Date] = [:]
+    var projectOwners: [String: String] = [:]
 
     static func read(saved: [SavedProject], store: ProjectStore, table: [Int: LiveProcess]) -> Self {
         var state = Self()
@@ -18,6 +18,7 @@ struct ProjectPresentation {
         for config in saved {
             let profile = ProjectProfiles.profile(config.path)
             state.profiles[config.path] = profile
+            let config = profile.developmentConfiguration(config)
             let selected = config.targetID ?? profile.targets.first(where: { $0.command == config.command })?.id
                 ?? "custom:" + TargetRuntime.key(config.command)
             state.selectedTargets[config.path] = selected
@@ -38,13 +39,61 @@ struct ProjectPresentation {
                     state.targetPhases[config.path, default: [:]][run.targetID ?? selected] = .failed
                 }
             }
-            if FileManager.default.fileExists(atPath: store.logURL(config.id).path) { state.logs.insert(config.id) }
         }
+        state.projectOwners = ProjectIdentity.owners(saved: saved, profiles: state.profiles)
+        state.activity = ProjectIdentity.activity(state.activity, owners: state.projectOwners)
         return state
     }
 
+    func openingBehavior(_ config: SavedProject) -> (kind: LaunchTarget.Kind?, onRegularRefresh: Bool) {
+        guard let target = selected(config) else { return (nil, false) }
+        guard target.kind == .service else { return (target.kind, false) }
+        if let members = target.members,
+           profiles[config.path]?.targets.contains(where: { members.contains($0.id) && [.web, .staticWeb].contains($0.kind) }) == true {
+            return (.web, false)
+        }
+        let local = ProjectProfiles.localCommand(target, owner: config.path)
+        if let words = ProjectProfiles.shellWords(local), let script = words.last,
+           ["dev", "start", "serve", "watch", "docs:dev"].contains(script),
+           words.dropLast() == ["npm", "run"] || words.dropLast() == ["pnpm", "run"]
+            || words.dropLast() == ["bun", "run"] || words.dropLast() == ["yarn"] {
+            return (.web, true)
+        }
+        return (.service, false)
+    }
+
+    func projectTypeLabel(config: SavedProject?, project: Project?, isOwnApp: Bool) -> String {
+        if isOwnApp { return LaunchTarget.Kind.desktop.projectTypeLabel }
+        if let config, let profile = profiles[config.path] {
+            if let kinds = profile.primaryKinds, !kinds.isEmpty {
+                return kinds.map(\.projectTypeLabel).joined(separator: " / ")
+            }
+            if let target = selected(config) { return target.kind.projectTypeLabel }
+            let rootTargets = profile.targets.filter { $0.directory == profile.path }
+            var seen = Set<LaunchTarget.Kind>()
+            let kinds = (rootTargets.isEmpty ? profile.targets : rootTargets)
+                .map(\.kind).filter { seen.insert($0).inserted }
+            if !kinds.isEmpty { return kinds.map(\.projectTypeLabel).joined(separator: " / ") }
+        }
+        if let kind = project?.session?.kind { return kind.projectTypeLabel }
+        if project?.desktop != nil { return LaunchTarget.Kind.desktop.projectTypeLabel }
+        if let project, !project.entryPoints.isEmpty { return LaunchTarget.Kind.web.projectTypeLabel }
+        switch project?.primaryService?.role {
+        case .api: return "API 服务"
+        case .service: return LaunchTarget.Kind.service.projectTypeLabel
+        default: return "类型待识别"
+        }
+    }
+
+    func needsLaunchConfiguration(_ config: SavedProject) -> Bool {
+        guard let profile = profiles[config.path], profile.developmentConfiguration(config).command.isEmpty else { return false }
+        return profile.automaticTargets.count != 1
+    }
+
     func selected(_ config: SavedProject) -> LaunchTarget? {
-        let targets = profiles[config.path]?.targets ?? []
+        guard let profile = profiles[config.path] else { return nil }
+        let config = profile.developmentConfiguration(config)
+        let targets = profile.targets
         if let id = config.targetID { return targets.first { $0.id == id } }
         return targets.first { $0.command == config.command } ?? (config.command.isEmpty && targets.count == 1 ? targets.first : nil)
     }

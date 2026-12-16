@@ -47,6 +47,13 @@ enum SimulatorDiscovery {
         return result
     }
 
+    static func uniqueSession(directory: String, saved: [SavedProject], table: [Int: LiveProcess], previous: [Int: String]) -> TargetSession? {
+        let existing = Set(previous.keys.filter { table[$0]?.signature == previous[$0] })
+        let matches = sessions(known: Array(Set(saved.map(\.path) + [directory])), table: table, excluding: existing)
+            .filter { $0.path == directory }
+        return matches.count == 1 ? matches.first : nil
+    }
+
     static func sessions(known: [String], table: [Int: LiveProcess], excluding: Set<Int>) -> [TargetSession] {
         let processes = table.values.filter { $0.uid == Int(getuid()) && $0.executable.contains("/CoreSimulator/Devices/") && $0.executable.contains(".app/") && !excluding.contains($0.pid) }
         guard !processes.isEmpty else { return [] }

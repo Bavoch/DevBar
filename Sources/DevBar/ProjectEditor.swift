@@ -23,12 +23,9 @@ enum ProjectEditor {
     static func edit(_ original: SavedProject? = nil, path: String? = nil) -> SavedProject? {
         guard let directory = original?.path ?? path ?? chooseDirectory() else { return nil }
         NSApp.activate(ignoringOtherApps: true)
-        let targets = ProjectProfiles.profile(directory).targets
-        let automaticCommand = original.flatMap { config in
-            targets.first(where: { $0.id == config.targetID })?.command
-                ?? targets.first(where: { $0.command == config.command })?.command
-        } ?? targets.first?.command ?? ""
-        let form = ProjectEditorForm(original: original, directory: directory, automaticCommand: automaticCommand)
+        let profile = ProjectProfiles.profile(directory)
+        let automaticCommand = profile.automaticTargets.first?.command ?? ""
+        let form = ProjectEditorForm(original: original.map(profile.developmentConfiguration), directory: directory, automaticCommand: automaticCommand, setupReason: profile.setupReason)
         let dialog = NSAlert()
         dialog.messageText = original == nil ? "添加项目" : "项目设置"
         dialog.informativeText = "设置项目名称与本地启动方式。"
@@ -49,7 +46,8 @@ enum ProjectEditor {
                 continue
             }
             var result = SavedProject(id: original?.id ?? UUID().uuidString, name: name, path: directory, command: command)
-            if result.command == original?.command { result.targetID = original?.targetID }
+            result.customDevelopmentCommand = form.custom.state == .on ? true : nil
+            result.targetID = form.custom.state == .on ? nil : profile.developmentTargetID
             return result
         }
         return nil
@@ -85,7 +83,7 @@ private final class ProjectEditorForm: NSObject {
     private let commandFields = NSStackView()
     weak var dialog: NSAlert?
 
-    init(original: SavedProject?, directory: String, automaticCommand: String) {
+    init(original: SavedProject?, directory: String, automaticCommand: String, setupReason: String? = nil) {
         name = NSTextField(string: original?.name ?? URL(fileURLWithPath: directory).lastPathComponent)
         command = NSTextField(string: original?.command ?? automaticCommand)
         super.init()
@@ -118,7 +116,7 @@ private final class ProjectEditorForm: NSObject {
         location.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         stack.addArrangedSubview(location)
         let explanation = NSTextField(wrappingLabelWithString: automaticCommand.isEmpty
-            ? "暂未识别到启动方式，可先保存项目，稍后设置。"
+            ? (setupReason ?? "暂未识别到启动方式，可先保存项目，稍后设置。")
             : "启动方式自动识别，仅在需要时自定义。")
         explanation.textColor = .secondaryLabelColor
         explanation.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -136,7 +134,7 @@ private final class ProjectEditorForm: NSObject {
             stack.addArrangedSubview(detected)
         }
         stack.addArrangedSubview(explanation)
-        custom.state = original.map { !$0.command.isEmpty && $0.command != automaticCommand } == true ? .on : .off
+        custom.state = original.map { $0.customDevelopmentCommand == true || !$0.command.isEmpty && $0.command != automaticCommand } == true ? .on : .off
         custom.target = self
         custom.action = #selector(toggleCustom)
         stack.addArrangedSubview(custom)

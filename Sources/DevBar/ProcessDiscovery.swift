@@ -7,6 +7,7 @@ struct Listener: Hashable, Codable {
     let process: String
     var scheme = "http"
     var path: String? = nil
+    var runToken: String? = nil
     var url: String { "\(scheme)://localhost:\(port)" + (path ?? "") }
 }
 
@@ -282,6 +283,42 @@ enum Discovery {
         try scanWithTable(knownPaths: knownPaths, light: light, onlyPaths: onlyPaths).projects
     }
 
+    private struct ManagedEndpoint {
+        let projectPath: String
+        let runToken: String
+        let previewPath: String?
+    }
+
+    /// A bundled driver or workspace launcher may live outside the site it serves.
+    /// Bind the socket to the same verified command identity used for Stop.
+    private static func managedEndpoints(_ listeners: [Listener], saved: [SavedProject],
+                                         store: ProjectStore, table: [Int: LiveProcess]) -> [Int: ManagedEndpoint] {
+        let records = store.runsByProjectID(for: Set(saved.map(\.id)))
+        var roots: [Int: ManagedEndpoint] = [:]
+        for config in saved {
+            for run in records[config.id] ?? [] {
+                guard let child = ProjectRunner.retainedChild(path: config.path, run: run, table: table) else { continue }
+                let target = ProjectProfiles.profile(config.path).targets.first { $0.id == run.targetID }
+                roots[child.pid] = ManagedEndpoint(projectPath: config.path, runToken: run.token, previewPath: target?.previewPath)
+            }
+        }
+        guard !roots.isEmpty else { return [:] }
+        var owners: [Int: ManagedEndpoint] = [:]
+        for listener in listeners {
+            var pid = listener.pid
+            for _ in 0..<64 {
+                guard pid > 1, let process = table[pid], process.uid == Int(getuid()) else { break }
+                if let root = roots[pid] {
+                    owners[listener.pid] = root
+                    break
+                }
+                guard process.parent != pid else { break }
+                pid = process.parent
+            }
+        }
+        return owners
+    }
+
     /// `light` skips HTTP probing and entry-point classification. Callers that
     /// only need process identity, `canStop`, desktop and session targets (e.g.
     /// stopping a project) use this to avoid the ~2s port-probe cost of a full
@@ -293,6 +330,10 @@ enum Discovery {
         let raw = try run("/usr/sbin/lsof", ["-nP", "-a", "-u", NSUserName(), "-iTCP", "-sTCP:LISTEN", "-Fpcn"])
         let listeners = parseListeners(raw)
         let liveTable = try ProcessTable.read()
+        let store = ProjectStore()
+        let saved = ((try? store.load()) ?? []).filter { scope?.contains($0.path) ?? true }
+        let savedSelections = Dictionary(uniqueKeysWithValues: saved.map { ($0.path, $0) })
+        let owners = managedEndpoints(listeners, saved: saved, store: store, table: liveTable)
         let rawCommands = try run("/bin/ps", ["-ww", "-U", NSUserName(), "-o", "pid=,args="])
         var commands: [Int: String] = [:]
         for line in rawCommands.split(separator: "\n") {
@@ -377,7 +418,9 @@ enum Discovery {
             }.first
             let usesWorkingDirectory = runtimeServices.subtracting(["Go"]).contains(process.label)
             let root: String
-            if let sourceRoot, !usesWorkingDirectory {
+            if let owner = owners[process.pid] {
+                root = owner.projectPath
+            } else if let sourceRoot, !usesWorkingDirectory {
                 guard scope?.contains(sourceRoot) ?? true else { continue }
                 root = sourceRoot
             } else {
@@ -389,7 +432,7 @@ enum Discovery {
                 && (!process.executable.contains("/node_modules/") || process.executable.contains(".app/Contents/MacOS/"))
             let scriptCommand = scripts.contains(where: { $0.hasPrefix(root + "/") }) || ownsScript(commands[process.pid] ?? "", root: root, cwd: directories[process.pid] ?? root)
             let knownService = runtimeServices.contains(process.label)
-            let strong = sourceExecutable || scriptCommand || knownService && process.label != "HTTP 服务"
+            let strong = owners[process.pid] != nil || sourceExecutable || scriptCommand || knownService && process.label != "HTTP 服务"
             process.canStop = process.category == .project && (knownService || strong)
             if process.canStop && strong { strongProcesses.insert(process.pid) }
             grouped[root, default: []].append(process)
@@ -421,7 +464,6 @@ enum Discovery {
                 label: session.kind == .browserExtension ? "插件会话" : "目标应用", canStop: session.canStop == true))
         }
         let applications = DesktopApplications.candidates()
-        let savedSelections = Dictionary(uniqueKeysWithValues: ((try? ProjectStore().load()) ?? []).map { ($0.path, $0) })
         let selections = savedSelections.filter { $0.value.targetID != nil }
         var desktopTargets: [String: DesktopTarget] = [:]
         for path in Set(grouped.keys).union(knownPaths) {
@@ -444,26 +486,36 @@ enum Discovery {
                     category: .project, label: "桌面应用", canStop: true))
             }
         }
+        let sockets = Dictionary(grouping: listeners, by: \.pid)
+        var endpointsByPath: [String: [Listener]] = [:]
         var candidates: [Listener] = []
-        if !light {
-            for entries in grouped.values {
-                let ids = Set(entries.map(\.pid))
-                _ = EntryPointSelector.assess(listeners: listeners.filter { ids.contains($0.pid) }, processes: entries,
+        for (path, entries) in grouped {
+            guard entries.contains(where: \.canStop) || sessions[path] != nil else { continue }
+            let observedPreview = savedSelections[path].flatMap { config in
+                ProjectProfiles.selected(config).flatMap { $0.command == config.command ? $0.previewPath : nil }
+            }
+            let endpoints = entries.flatMap { sockets[$0.pid] ?? [] }.map { socket in
+                var endpoint = socket
+                if let owner = owners[socket.pid] {
+                    endpoint.path = owner.previewPath
+                    endpoint.runToken = owner.runToken
+                } else {
+                    endpoint.path = observedPreview
+                }
+                return endpoint
+            }.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
+            endpointsByPath[path] = endpoints
+            if !light {
+                _ = EntryPointSelector.assess(listeners: endpoints, processes: entries,
                     commands: commands, parents: parents, probe: { listener in
                         candidates.append(listener)
                         return HTTPObservation(kind: .unknown)
                     })
             }
-            LocalWebProbe.prefetch(candidates)
         }
+        LocalWebProbe.prefetch(candidates)
         let projects = grouped.compactMap { path, entries -> Project? in
-            guard !ProjectProfiles.isApplicationBundlePath(path) else { return nil }
-            guard entries.contains(where: \.canStop) || sessions[path] != nil else { return nil }
-            let ids = Set(entries.map(\.pid))
-            var projectListeners = listeners.filter { ids.contains($0.pid) }.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
-            if let saved = savedSelections[path], let selected = ProjectProfiles.selected(saved), selected.command == saved.command, let preview = selected.previewPath {
-                projectListeners = projectListeners.map { listener in var value = listener; value.path = preview; return value }
-            }
+            guard !ProjectProfiles.isApplicationBundlePath(path), let projectListeners = endpointsByPath[path] else { return nil }
             let details: [PortAssessment]
             if light {
                 // Stop only needs process identity/canStop/desktop/session; skip
@@ -513,6 +565,7 @@ enum Discovery {
                     listeners: projectListeners, processes: entries.map { process in var value = process; value.identity = liveTable[process.pid]; return value }.sorted { $0.pid < $1.pid },
                     entryPoints: entryPoints, auxiliaryServices: projectListeners.filter { !entrySet.contains($0.port) }, portDetails: details, desktop: desktop, controlProcesses: identities, session: sessions[path])
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        return (projects, liveTable)
+        let identities = scope == nil ? ProjectIdentity.owners(saved: saved) : [:]
+        return (ProjectIdentity.projects(projects, owners: identities), liveTable)
     }
 }

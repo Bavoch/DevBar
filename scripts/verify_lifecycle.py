@@ -102,9 +102,9 @@ http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), http.server.SimpleHTTPRe
         assert duplicate.returncode != 0
         items = menu_items()
         assert any(row.get('action') == 'stopProject:' for row in items)
-        assert any(row.get('action') == 'showLog:' for row in flatten(items))
+        assert all(row['title'] != '查看日志' for row in flatten(items))
         assert any(row['title'] == '停止' for row in items)
-        assert not any(row['title'] in ['查看日志', '设置…', '移除'] for row in items)
+        assert not any(row['title'] in ['设置…', '移除'] for row in items)
         cli('--stop-project', ident)
         runner.wait(timeout=10)
         until(lambda: not listening(main_port), 'Managed server still listening')
