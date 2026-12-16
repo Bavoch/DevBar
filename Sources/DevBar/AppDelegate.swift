@@ -475,6 +475,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !row.isEnabled { row.toolTip = "暂时无法确认运行进程，请刷新后重试" }
         }
         child.addItem(.separator())
+        if !ownsThisApp, project.isRunning, operations[project.path] == nil {
+            add("重启", action: #selector(restartProject(_:)), value: project.path, to: more)
+        }
         addManagementItems(path: project.path, config: config, to: more)
         addSubmenu("更多", child: more, to: child).identifier = Self.projectMoreID
         return child
@@ -730,7 +733,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuild()
         precondition(placeholder.isEnabled && placeholder.action == #selector(openDesktop(_:)))
         let management = panel.visible.first { $0.path == path }!.more.items.filter { $0.action != nil }
-        precondition(management.map(\.title) == ["打开目录", "设置…", "移除"])
+        precondition(management.map(\.title) == ["重启", "打开目录", "设置…", "移除"])
+        let restart = management.first { $0.title == "重启" }!
+        precondition(restart.action == #selector(restartProject(_:)) && restart.target === self
+                     && restart.representedObject as? String == path)
         precondition(!launchFailed(inactiveDesktop, config: config) && stop.title == "停止")
         projects = [initial]
         updateProjectMenus()
@@ -738,12 +744,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         operations[path] = "停止中…"
         rebuild()
         precondition(stop.action == nil && !stop.isEnabled)
+        precondition(!panel.visible.first { $0.path == path }!.more.items.contains { $0.title == "重启" })
         operations[path] = nil
         projects = []
         rebuild()
         let stoppedChild = menu.items.first(where: { $0.representedObject as? String == path })!.submenu!
         precondition(stoppedChild === child)
         precondition(stop.title == "运行" && stop.action == #selector(startProject(_:)))
+        precondition(!panel.visible.first { $0.path == path }!.more.items.contains { $0.title == "重启" })
         let failed = Project(path: path, name: "Fixture", listeners: [], processes: [], entryPoints: [], auxiliaryServices: [],
                              freshness: RuntimeFreshness(state: .failed, reason: "命令已退出"))
         presentation.activeTargets[path] = []
@@ -1093,9 +1101,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func retryProject(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String, let config = saved.first(where: { $0.id == id }) else { return }
+        restart(config, observed: projects.first { $0.path == config.path })
+    }
+
+    @objc private func restartProject(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String, operations[path] == nil,
+              let observed = projects.first(where: { $0.path == path }), observed.isRunning else { return }
+        let config = saved.first { $0.path == path }
+            ?? SavedProject(name: observed.name, path: path, command: "")
+        restart(config, observed: observed)
+    }
+
+    private func restart(_ config: SavedProject, observed: Project?) {
         let store = self.store
-        let observed = projects.first { $0.path == config.path }
-        perform(path: config.path, message: "启动中", opensWhenReady: true) { try ProjectRunner.restartProject(ProjectProfiles.profile(config.path).developmentConfiguration(config), store: store, observed: observed) }
+        perform(path: config.path, message: "启动中", opensWhenReady: true) {
+            let config = ProjectProfiles.profile(config.path).developmentConfiguration(config)
+            if observed != nil, try !store.load().contains(where: { $0.path == config.path }) {
+                try store.save(config)
+            }
+            try ProjectRunner.restartProject(config, store: store, observed: observed)
+        }
     }
 
     @objc private func editObservedProject(_ sender: NSMenuItem) {
