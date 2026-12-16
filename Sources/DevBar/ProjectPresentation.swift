@@ -3,6 +3,7 @@ import Foundation
 /// Prepared on the worker queue. Rendering and button feedback must never run
 /// process discovery, inspect toolchains or walk project directories.
 struct ProjectPresentation {
+    private var unavailablePaths = Set<String>()
     var profiles: [String: ProjectProfile] = [:]
     var selectedTargets: [String: String] = [:]
     var activeTargets: [String: Set<String>] = [:]
@@ -19,6 +20,12 @@ struct ProjectPresentation {
             let profile = ProjectProfiles.profile(config.path)
             state.profiles[config.path] = profile
             let config = profile.developmentConfiguration(config)
+            var directory: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: config.path, isDirectory: &directory) && directory.boolValue
+            let recognized = config.customDevelopmentCommand == true || profile.automaticTargets.contains { $0.command == config.command }
+            if !exists || !recognized || config.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                state.unavailablePaths.insert(config.path)
+            }
             let selected = config.targetID ?? profile.targets.first(where: { $0.command == config.command })?.id
                 ?? "custom:" + TargetRuntime.key(config.command)
             state.selectedTargets[config.path] = selected
@@ -85,9 +92,8 @@ struct ProjectPresentation {
         }
     }
 
-    func needsLaunchConfiguration(_ config: SavedProject) -> Bool {
-        guard let profile = profiles[config.path], profile.developmentConfiguration(config).command.isEmpty else { return false }
-        return profile.automaticTargets.count != 1
+    func canLaunch(_ config: SavedProject) -> Bool {
+        !unavailablePaths.contains(config.path) && (profiles[config.path] != nil || !config.command.isEmpty)
     }
 
     func selected(_ config: SavedProject) -> LaunchTarget? {

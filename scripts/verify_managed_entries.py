@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix="DevBar core flow ") as folder:
     blank = base / "作品资料"
     blank.mkdir()
     cli("--add-project", blank)
-    assert any(item.get("action") == "editProject:" and item["title"] == "设置" for item in row(blank)["items"])
+
     desktop = base / "桌面端只有前端"
     desktop.mkdir()
     (desktop / "node_modules").mkdir()
@@ -50,8 +50,16 @@ with tempfile.TemporaryDirectory(prefix="DevBar core flow ") as folder:
     configs = json.loads(cli("--list-projects"))
     config = next(config for config in configs if config["name"] == desktop.name)
     assert config["command"] == ""
-    assert any(item.get("action") == "editProject:" for item in row(desktop)["items"])
-    print("PASS: missing launch command and renderer-only desktop project offer setup as their primary action", flush=True)
+    missing = base / "已移走"
+    missing.mkdir()
+    cli("--add-project", missing, "--command", "npm run dev")
+    missing.rmdir()
+    menu = json.loads(cli("--menu-json"))
+    assert not {str(blank), str(desktop), str(missing)}.intersection(item.get("value") for item in menu)
+    assert "editProject:" not in str(menu)
+    (blank / "index.html").write_text("<title>Recovered</title>")
+    assert any(item.get("action") == "startProject:" for item in row(blank)["items"])
+    print("PASS: unavailable entries stay hidden and return when recognized", flush=True)
 
     workspace = base / "多端工作区"
     mobile = workspace / "apps" / "phone"

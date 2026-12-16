@@ -17,7 +17,15 @@ cp docs/{launch-permissions,open-source-readiness,platform-matrix,product-princi
 mkdir -p "$stage/Contents/Resources/website/assets"
 cp website/assets/devbar-panel.png "$stage/Contents/Resources/website/assets/"
 cp README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md LICENSE "$stage/Contents/Resources/"
-sips -s format icns icon.png --out "$stage/Contents/Resources/DevBar.icns" >/dev/null
+# 1024 像素母稿直接交给 sips 转 ICNS 会失败，按系统图标集提供各倍率。
+iconset="$stage/DevBar.iconset"
+mkdir "$iconset"
+for edge in 16 32 128 256 512; do
+  sips -z "$edge" "$edge" icon.png --out "$iconset/icon_${edge}x${edge}.png" >/dev/null
+  sips -z "$((edge * 2))" "$((edge * 2))" icon.png --out "$iconset/icon_${edge}x${edge}@2x.png" >/dev/null
+done
+iconutil -c icns "$iconset" -o "$stage/Contents/Resources/DevBar.icns"
+rm -r "$iconset"
 chmod +x "$stage/Contents/Resources/devbar" "$stage/Contents/Resources/install-cli.sh"
 release_version="0.16.1"
 cat > "$stage/Contents/Info.plist" <<PLIST

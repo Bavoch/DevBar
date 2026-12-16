@@ -2,6 +2,7 @@
 from pathlib import Path
 import json,os,shutil,subprocess,tempfile
 ROOT=Path(__file__).resolve().parents[1]
+assert (ROOT/'website/icon.png').read_bytes() == (ROOT/'icon.png').read_bytes(), 'Website and app icons must match'
 assert (ROOT/'icon.png').read_bytes() == (ROOT/'Sources/DevBar/Resources/AppIcon.png').read_bytes(), 'About icon must match the product icon master'
 with tempfile.TemporaryDirectory(prefix='Relocated product ',dir=ROOT/'work') as folder:
     base=Path(folder);app=base/'DevBar Product.app'

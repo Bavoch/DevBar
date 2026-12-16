@@ -159,7 +159,8 @@ struct ProjectStore {
             var changed = false
             for project in projects where project.processes.contains(where: \.canStop) || project.session != nil {
                 guard !ProjectProfiles.isApplicationBundlePath(project.path) else { continue }
-                let config = SavedProject(name: project.name, path: project.path, command: Self.suggestion(project.path))
+                guard var config = Self.detectedProject(project.path) else { continue }
+                config.name = project.name
                 guard !paths.contains(config.path), !excluded.contains(config.path), !(directory.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/DevBar").standardizedFileURL && Self.isOwnWorkspace(config.path)) else { continue }
                 var isDirectory: ObjCBool = false
                 guard !config.name.isEmpty, FileManager.default.fileExists(atPath: config.path, isDirectory: &isDirectory), isDirectory.boolValue else { continue }

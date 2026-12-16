@@ -1,5 +1,5 @@
 {
-  "source": "docs/brand/devbar-logo-concept-02.png",
+  "source": "docs/brand/devbar-mark.svg",
   "output": "Sources/DevBar/Resources/StatusBarIconTemplate.png",
   "pixels": [
     36,
@@ -10,7 +10,7 @@
     18
   ],
   "template": true,
-  "color": "white",
+  "color": "black",
   "background": "transparent",
   "aperture": "transparent"
 }

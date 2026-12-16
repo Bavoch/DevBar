@@ -26,7 +26,6 @@ struct PanelProject {
     let control: NSMenuItem?
     let more: NSMenu
     var operation: String? = nil
-    var needsConfiguration = false
 
     var renderSignature: RenderSignature {
         RenderSignature(
@@ -238,8 +237,15 @@ private final class PanelButton: NSButton {
         bezelColor = hovered ? .selectedControlColor : nil
     }
 
-    func setActionLabel(symbol: String, loading: Bool = false) {
+    private weak var iconOnlyLabel: PanelButtonLabel?
+
+    func clearActionLabel() {
+        iconOnlyLabel = nil
         subviews.filter { $0 is PanelButtonLabel }.forEach { $0.removeFromSuperview() }
+    }
+
+    func setActionLabel(symbol: String, loading: Bool = false) {
+        clearActionLabel()
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: 13)
         label.textColor = isEnabled || loading ? .labelColor : .disabledControlTextColor
@@ -259,21 +265,38 @@ private final class PanelButton: NSButton {
             image.imageScaling = .scaleProportionallyUpOrDown
             icon = image
         }
-        let content = PanelButtonLabel(views: [icon, label])
+        let content = PanelButtonLabel(views: title.isEmpty ? [icon] : [icon, label])
         content.orientation = .horizontal
         content.alignment = .centerY
         content.spacing = 4
-        // Use a shared visual center instead of NSButtonCell's image baseline,
-        // which positions small SF Symbols below Chinese button text.
         title = ""
         addSubview(content)
-        content.translatesAutoresizingMaskIntoConstraints = false
+        let side: CGFloat = loading ? 12 : 10
         NSLayoutConstraint.activate([
-            icon.widthAnchor.constraint(equalToConstant: loading ? 12 : 10),
-            icon.heightAnchor.constraint(equalToConstant: loading ? 12 : 10),
-            content.centerXAnchor.constraint(equalTo: centerXAnchor),
-            content.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: side),
+            icon.heightAnchor.constraint(equalToConstant: side),
         ])
+        if content.arrangedSubviews.count == 1 {
+            iconOnlyLabel = content
+            content.setFrameSize(content.fittingSize)
+            needsLayout = true
+        } else {
+            content.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                content.centerXAnchor.constraint(equalTo: centerXAnchor),
+                content.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        guard let content = iconOnlyLabel else { return }
+        // AppKit can extend the cell asymmetrically beyond the visible glass.
+        let surface = actionSurface ?? self
+        let rect = convert(surface.bounds, from: surface)
+        content.setFrameOrigin(NSPoint(x: rect.midX - content.frame.width / 2,
+                                       y: rect.midY - content.frame.height / 2))
     }
 
     @objc private func invoke() { handler?(self) }
@@ -297,6 +320,32 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private var loadError: String?
     var onAdd: (() -> Void)?
     var onRefresh: (() -> Void)?
+    private lazy var refreshButton: PanelButton = PanelButton(title: "刷新", symbol: "arrow.clockwise") { [weak self] _ in
+        guard let self, let onRefresh = self.onRefresh, !self.isRefreshing else { return }
+        self.refreshReset?.invalidate()
+        self.refreshButton.isEnabled = false
+        self.refreshButton.imagePosition = .noImage
+        self.refreshButton.setAccessibilityLabel("正在刷新")
+        self.refreshButton.setActionLabel(symbol: "arrow.clockwise", loading: true)
+        onRefresh()
+    }
+    private var refreshReset: Timer?
+    var isRefreshing: Bool { !refreshButton.isEnabled }
+
+    func finishRefresh(succeeded: Bool) {
+        refreshButton.clearActionLabel()
+        refreshButton.imagePosition = .imageOnly
+        refreshButton.isEnabled = true
+        refreshButton.setAccessibilityLabel("刷新")
+        let normal = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新")
+        refreshButton.image = normal
+        guard succeeded else { return }
+        refreshButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "已刷新")
+        refreshReset = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshButton.image = normal }
+        }
+    }
+
     var onMore: ((NSView) -> Void)?
     var onClose: (() -> Void)?
     var onResize: ((NSSize) -> Void)?
@@ -316,7 +365,7 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let header = NSStackView(views: [identity, spacer,
             PanelButton(title: "添加项目", symbol: "plus") { [weak self] _ in self?.onAdd?() }.makeActionSurface(),
-            PanelButton(title: "刷新", symbol: "arrow.clockwise") { [weak self] _ in self?.onRefresh?() }.makeActionSurface(),
+            refreshButton.makeActionSurface(),
             PanelButton(title: "更多", symbol: "ellipsis") { [weak self] button in self?.onMore?(button) }.makeActionSurface()])
         header.orientation = .horizontal
         header.distribution = .fill
@@ -505,7 +554,7 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
         else if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "f" {
             window?.makeKey(); window?.makeFirstResponder(search)
         } else if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "n" { onAdd?() }
-        else if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "r" { onRefresh?() }
+        else if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "r" { refreshButton.performClick(nil) }
         else { super.keyDown(with: event) }
     }
     func numberOfRows(in tableView: NSTableView) -> Int { visible.count }
@@ -745,7 +794,6 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
                 view.search.stringValue = ""
                 view.update([], running: 0, error: nil, scanning: false)
                 PanelPreview.write(view, path: base + "-empty" + suffix + ".png")
-                ProjectEditor.verifyAppearance(path: base + "-settings" + suffix + ".png", appearance: appearance)
             }
             view.onResize = nil
             view.update(mixed, running: 1, error: nil, scanning: false)
@@ -755,11 +803,8 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
         let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var refreshed = 0
         view.onRefresh = { refreshed += 1 }
-        func findRefresh(_ root: NSView) -> PanelButton? {
-            if let button = root as? PanelButton, button.toolTip == "刷新" { return button }
-            return root.subviews.compactMap { findRefresh($0) }.first
-        }
-        let button = findRefresh(view)!
+        let button = view.refreshButton
+        let refreshIcon = button.image
         func verifyActionHover(_ button: PanelButton) {
             let frame = button.frame
             let responder = window.firstResponder
@@ -800,6 +845,22 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
         precondition(refreshed == 1 && window.isKeyWindow && window.firstResponder === view,
                      "Toolbar buttons must preserve panel activity without starting search editing")
         precondition(NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground)
+        precondition(view.isRefreshing)
+        precondition(button.imagePosition == .noImage)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let spinner = button.subviews.compactMap { $0 as? PanelButtonLabel }.first!.arrangedSubviews[0]
+        let surface = button.actionSurface!
+        let rect = spinner.convert(spinner.bounds, to: surface)
+        precondition(rect.width > 0 && rect.height > 0 &&
+                     abs(rect.midX - surface.bounds.midX) < 0.5 && abs(rect.midY - surface.bounds.midY) < 0.5,
+                     "Refresh progress must stay centered in the visible button: \(rect) in \(surface.bounds)")
+        if let output {
+            PanelPreview.write(view, path: URL(fileURLWithPath: output).deletingPathExtension().path + "-refresh.png")
+        }
+        button.performClick(nil)
+        precondition(refreshed == 1)
+        view.finishRefresh(succeeded: true)
+        precondition(button.isEnabled && button.image != nil && button.image != refreshIcon)
         func verifySearchLayout() {
             window.contentView?.layoutSubtreeIfNeeded()
             let searchFrame = view.searchSurface.convert(view.searchSurface.bounds, to: view)
@@ -885,7 +946,9 @@ final class ProjectPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate
             precondition(view.search.currentEditor() != nil, "Search must accept focus again after a blank click")
         }
         click(button, at: NSPoint(x: button.bounds.midX, y: button.bounds.midY))
-        precondition(refreshed == 2, "Search focus handling must not consume toolbar actions")
+        precondition(refreshed == 2 && view.isRefreshing, "Search focus handling must not consume toolbar actions")
+        view.finishRefresh(succeeded: false)
+        precondition(button.isEnabled && button.image?.accessibilityDescription == "刷新")
         view.search.stringValue = "missing"; view.filter()
         window.setContentSize(view.frame.size)
         window.contentView?.layoutSubtreeIfNeeded()
@@ -1116,7 +1179,7 @@ private final class PanelProjectCellView: NSTableCellView {
             controlButton.toolTip = label
             controlButton.setAccessibilityLabel(label)
             controlButton.isEnabled = (!loading || canStopWhileStarting) && action.isEnabled && action.action != nil
-            let symbol = model.needsConfiguration ? "slider.horizontal.3" : (model.isRunning || canStopWhileStarting ? "stop.fill" : "play.fill")
+            let symbol = model.isRunning || canStopWhileStarting ? "stop.fill" : "play.fill"
             controlButton.setActionLabel(symbol: symbol, loading: loading)
         } else {
             controlSurface.isHidden = true
